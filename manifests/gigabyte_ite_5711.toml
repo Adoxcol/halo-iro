@@ -1,0 +1,54 @@
+[device]
+id = "gigabyte-ite-5711"
+vendor = "Gigabyte"
+model = "ITE motherboard lighting controller"
+bus = "usb_hid"
+driver = "gigabyte_ite"
+vid = 0x048D
+pids = [0x5711, 0x5702, 0x8297]
+
+# These collections are confirmed for the 5711 only.
+[[device.interfaces]]
+pid = 0x5711
+interface_number = 1
+usage_page = 0xFF89
+usage = 0x00CC
+role = "rgb_control"
+
+[[device.interfaces]]
+pid = 0x5711
+interface_number = 1
+usage_page = 0xFF89
+usage = 0x0010
+role = "ignore"
+
+[[device.interfaces]]
+pid = 0x5711
+interface_number = 0
+usage_page = 0x0059
+usage = 0x0001
+role = "lamp_array"
+
+[[zones]]
+name = "ARGB_V2_1 (5V 3-Pin)"
+template = "mirrored_fan_hub"
+led_count = 12
+max_led_count = 120
+resizable = true
+requires_user_mapping = true
+
+[[zones]]
+name = "ARGB_V2_2 (5V 3-Pin)"
+template = "led_strip"
+led_count = 12
+max_led_count = 120
+resizable = true
+requires_user_mapping = true
+
+[[zones]]
+name = "ARGB_V2_3 (5V 3-Pin)"
+template = "case_fan"
+led_count = 12
+max_led_count = 120
+resizable = true
+requires_user_mapping = true

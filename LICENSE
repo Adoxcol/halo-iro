@@ -1,0 +1,21 @@
+halo-iro — Unified, Lightweight Lighting Engine for Windows
+Copyright (C) 2026 halo-iro Contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU General Public License for more details.
+
+Full GPL-3.0 license text: https://www.gnu.org/licenses/gpl-3.0.txt
+SPDX-License-Identifier: GPL-3.0-or-later
+
+NOTE ON PAWNIO:
+PawnIO is an optional, independently distributed kernel driver by namazso.
+halo-iro MUST NOT bundle the proprietary signed PawnIO installer binary inside
+a GPLv3 installer archive; instead, the opt-in flow downloads and verifies the
+official release from https://github.com/namazso/PawnIO.Setup or invokes winget.

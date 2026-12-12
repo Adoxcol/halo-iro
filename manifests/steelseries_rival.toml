@@ -1,0 +1,6 @@
+vendor_id = 0x1038
+product_id = 0x184C
+model = "Rival 3"
+interface_number = 3
+protocol = "rival_3"
+zones = ["Front","Middle","Rear","Logo"]

@@ -1,0 +1,5 @@
+vendor_id = 0x046D
+product_ids = [0xC336, 0xC332, 0xC08B]
+protocol = "hidpp_2"
+feature_pages = [0x8070, 0x8071]
+requires_static_effect_query = true

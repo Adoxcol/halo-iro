@@ -1,0 +1,17 @@
+# Windows sources from tauri-apps/plugins-workspace, tag single-instance-v2.5.4.
+# This offline package contains the Windows implementation with default features.
+[package]
+name = "tauri-plugin-single-instance"
+version = "2.5.4"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/tauri-apps/plugins-workspace"
+publish = false
+
+[dependencies]
+tracing = "0.1"
+tauri = {version="2",default-features=false}
+windows-sys = {version="0.61",features=["Win32_System_Threading","Win32_System_DataExchange","Win32_Foundation","Win32_UI_WindowsAndMessaging","Win32_Security","Win32_System_LibraryLoader","Win32_Graphics_Gdi"]}
+
+[lints.rust]
+unexpected_cfgs = {level="warn",check-cfg=['cfg(feature, values("semver","deep-link"))']}

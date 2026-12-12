@@ -1,0 +1,23 @@
+[device]
+id = "drunkdeer-a75"
+vendor = "DrunkDeer"
+model = "82-key RGB keyboard"
+bus = "usb_hid"
+driver = "drunkdeer_a75"
+vid = 0x352D
+pids = [0x2383]
+
+[[device.interfaces]]
+interface_number = 1
+usage_page = 0xFF00
+usage = 0x0000
+role = "rgb_control"
+report_type = "output"
+report_id = 0x04
+payload_length = 63
+
+[[zones]]
+name = "Per-Key Matrix"
+template = "keyboard"
+led_count = 82
+resizable = false

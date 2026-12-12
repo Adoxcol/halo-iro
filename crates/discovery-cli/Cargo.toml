@@ -1,0 +1,13 @@
+[package]
+name = "halo-iro-discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+halo-bus-hid = { path = "../bus-hid" }
+halo-bus-nvapi = { path = "../bus-nvapi" }
+halo-bus-pawnio = { path = "../bus-pawnio" }
+halo-conflict-guard = { path = "../conflict-guard" }
+serde.workspace = true
+serde_json.workspace = true

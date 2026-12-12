@@ -1,0 +1,14 @@
+[device]
+id = "gskill-trident-z5-neo-ddr5"
+vendor = "G.SKILL"
+model = "DDR5 RGB memory"
+bus = "smbus_pawn_io"
+driver = "ene_ram"
+requires_pawnio = true
+ram_generation = "ddr5"
+
+[[zones]]
+name = "DIMM Light Bar"
+template = "ram_stick"
+led_count = 8
+resizable = false

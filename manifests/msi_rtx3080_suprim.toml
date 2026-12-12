@@ -1,0 +1,14 @@
+[device]
+id = "msi-rtx3080-suprim"
+vendor = "MSI"
+model = "Mystic Light graphics card"
+bus = "nvapi_i2c"
+driver = "msi_gpu"
+subsystem_vendor = 0x1462
+i2c_address = 0x68
+
+[[zones]]
+name = "Shroud & Side Bar"
+template = "gpu"
+led_count = 1
+resizable = false

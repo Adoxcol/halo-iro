@@ -1,0 +1,40 @@
+# Hardware protocols · Version 0.1
+
+## USB keyboards and mice
+
+Run `cargo run -p halo-iro-discovery` to collect USB identifiers, interfaces and usages without changing lights. Validate the exact HID collection before opening a device. The per-key keyboard driver is checked against 21 captured red, green and blue output reports. Those fixtures establish the output format only. Keep Static Only enabled for devices that may store lighting changes on board.
+
+## ARGB headers
+
+For ITE 0x5711 use interface 1 and the FF89:00CC collection. Leave FF89:0010 alone and reserve 0059:0001 for LampArray. A passive hub cannot tell the controller how many fans are connected. Its signal repeats across ports. A length limit or a configured buffer size does not establish the physical LED count.
+
+## NVIDIA graphics cards
+
+The PCI catalog in `manifests/nvidia-pci.csv` records numeric controller facts from the [OpenRGB detector tables](https://github.com/CalcProgrammer1/OpenRGB/tree/efb0857028a05ed28ad186a5c0ca322935bc89e9). It identifies potential transports. A write also requires a successful controller probe.
+
+Use `halo-iro-daemon.exe --probe-gpu` for read-only diagnostics. MSI controllers require an exact PCI match and two matching brightness and speed samples at 0x68. Valid ranges are 0–100 and 0–4 respectively. Mode is a mutable setting. The static test reads the registers before and after a volatile update. Never send the profile-save command. Controllers requiring a write before discovery stay in diagnostics.
+
+## Optional memory lighting
+
+Use the signed PawnIO module for the platform, `SmbusPIIX4.bin` on supported AMD systems or `SmbusI801.bin` on Intel. Acquire `Global\Access_SMBUS.HTP.Method` around every SMBus transaction. Verify the ENE identity before RGB writes, preserve and restore SPD5118 MR11 on DDR5 and never write to PMIC addresses or SPD EEPROM. Read-only candidate signatures for other families do not enable writes.
+
+## Other supported USB controllers
+
+The IT5702 and IT8297 backend follows the documented [RGB Fusion 2 zone model](https://github.com/liquidctl/liquidctl/blob/main/docs/gigabyte-rgb-fusion2-guide.md) and [fixed-color wire format](https://github.com/liquidctl/liquidctl/blob/main/liquidctl/driver/rgb_fusion2.py). Only the FF89:00CC collection is eligible. The controller name must match the PID following the 0x60 query. The single-color zone numbers do not identify physical fan or strip wiring.
+
+For 0B05:18F3, see the [Aura USB identity queries](https://openrgb-wiki.readthedocs.io/en/latest/asus/ASUS-Aura-USB/) and [configuration and direct-channel layout](https://github.com/TimP4w/HaloDaemon-plugins/blob/main/asus_aura_usb/docs/protocol.md). Only positively identified controllers with one to three declared headers and nonzero lengths of up to 120 LEDs are admitted. No stop, flash, configuration-save or guessed length command is sent during probing.
+
+Both backends need bench validation. Do not add new PIDs by vendor match alone.
+
+## Animated handoff on Quit
+
+Only an explicit daemon quit requests handoff. The daemon stops rendering, finishes pending static frames, then selects onboard animations for eligible channels using already verified handles. A restart for elevation skips handoff. A hidden, disabled, failed, blacked-out or Static Only channel must never start an onboard animation. WebHID devices keep their last static frame. Their paint preview updates locally and the app commits the stroke on release. On other controllers a long stroke sends intermediate updates.
+
+The protocol references are scoped to these OpenRGB controller directories.
+
+- **GigabyteRGBFusion2USBController** for IT5711 direct-mode masks, zone selection, effect codes and timing.
+- **MSIGPUController** for the original and newer MSI GPU mode, color, speed and brightness registers. The Suprim path does not issue a profile save.
+- **ENESMBusController** for ENE memory mode and volatile apply registers. Keep the PawnIO identity checks, mutex and DDR5 page restoration.
+- **AsusAuraUSBController**, **MSIMotherboardController** and **ASRockPolychromeUSBController** for supported USB board layouts, zones and effect packets.
+
+Bench check each controller revision with one static channel and one animated channel where possible. Quit with handoff on, inspect the static channel and check for motion on the other channel. Reopen and confirm direct updates resume. Repeat with the setting off, with Static Only and with lights off. Confirm that a painted pattern survives a restart, including dimmed colors, and that the first LED and last LED match physical order. Packet tests cannot establish that a particular firmware retains a mode after the USB or bus handle closes.

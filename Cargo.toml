@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-types",
+    "crates/effect-engine",
+    "crates/bus-hid",
+    "crates/bus-lamparray",
+    "crates/bus-nvapi",
+    "crates/bus-pawnio",
+    "crates/devices",
+    "crates/conflict-guard",
+    "crates/daemon",
+    "crates/discovery-cli",
+]
+exclude = [
+    "ui/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+thiserror = "2.0"
+tokio = { version = "1.42", features = ["full"] }
+hidapi = "2.6"
+sysinfo = "0.33"

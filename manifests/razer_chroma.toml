@@ -1,0 +1,15 @@
+vendor_id = 0x1532
+protocol = "chroma_feature_90"
+[[devices]]
+pid = 0x00BF
+model = "DeathAdder V4 Pro"
+capability = "status_indicators_only"
+[[devices]]
+pid = 0x0203
+model = "BlackWidow Chroma"
+[[devices]]
+pid = 0x0209
+model = "BlackWidow Tournament Edition Chroma"
+[[devices]]
+pid = 0x0046
+model = "Mamba Tournament Edition"

@@ -1,0 +1,22 @@
+[package]
+name = "halo-iro"
+version = "0.1.0"
+description = "Lightweight Windows RGB lighting controller"
+authors = ["dskun"]
+homepage = "https://dskun.dev"
+edition = "2021"
+license = "GPL-3.0-or-later"
+[lib]
+name = "halo_iro_lib"
+[build-dependencies]
+tauri-build = { version = "2.5", features = [] }
+[target.'cfg(windows)'.dependencies]
+tauri-plugin-single-instance = { version = "2", path = "vendor/tauri-plugin-single-instance" }
+winreg = "0.56"
+halo-bus-lamparray = {path="../../crates/bus-lamparray",features= ["hotkeys"] }
+
+[dependencies]
+tauri = { version = "2.13", features = ["tray-icon", "image-png"] }
+serde_json = "1"
+halo-core-types = {path="../../crates/core-types"}
+tokio = {version="1",features= ["net", "time", "io-util", "sync"] }

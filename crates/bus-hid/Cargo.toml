@@ -1,0 +1,11 @@
+[package]
+name = "halo-bus-hid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+halo-core-types = { path = "../core-types" }
+hidapi.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,47 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "halo-iro",
+  "version": "0.1.0",
+  "identifier": "dev.haloiro.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "halo-iro",
+        "width": 1160,
+        "height": 740,
+        "minWidth": 900,
+        "minHeight": 600,
+        "resizable": true,
+        "transparent": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "dskun",
+    "copyright": "Copyright (C) 2026 dskun (GPL-3.0-or-later)",
+    "shortDescription": "halo-iro Version 0.1 Windows RGB lighting controller",
+    "externalBin": ["binaries/halo-iro-daemon"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
+  }
+}
