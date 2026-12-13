@@ -91,21 +91,23 @@ option {background:var(--field);color:var(--ink)}
 .hi-context label,.hi-context strong{display:block;font-size:12px;color:var(--muted)}
 .hi-context select{display:block;margin-top:5px;padding:6px;width:100%;border-radius:8px;background:var(--field);color:var(--ink)}
 .hi-context hr{margin:4px 8px;border-color:var(--line)}
-.hi-studio {width:96vw;height:94vh;max-width:96vw;max-height:94vh;padding:0;overflow:hidden}
+.hi-studio {width:96vw;height:94dvh;max-width:96vw;max-height:94dvh;padding:0;overflow:hidden}
 .hi-studio-body {height:100%;display:grid;grid-template-rows:auto minmax(0,1fr);gap:24px;padding:clamp(18px,3vw,44px);background:radial-gradient(circle at 0 0,#aba1ed32,transparent 54%)}
-.hi-studio-grid{min-height:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,32%);gap:24px}
+.hi-studio-grid{min-height:0;overflow:hidden;display:grid;grid-template-rows:minmax(0,1fr);grid-template-columns:minmax(0,1fr) minmax(300px,32%);gap:24px}
 .hi-studio-grid section,.hi-studio-grid aside{border:1px solid var(--line);border-radius:18px;background:var(--glass);padding:20px;min-width:0}
-.hi-studio-grid section{display:flex;flex-direction:column;justify-content:safe center;gap:12px;overflow:auto;min-height:0}
+.hi-studio-grid section{display:flex;flex-direction:column;gap:12px;overflow:hidden;min-height:0}
 .hi-studio-grid aside{overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
-.hi-diagram.hi-large{width:100%;height:auto;aspect-ratio:2/1;border-radius:15px;background:radial-gradient(ellipse at 50% 50%,#2c2c41,#14131e)}
-@media(max-width:760px){.hi-studio-grid{grid-template-columns:1fr;overflow-y:auto}.hi-studio-grid aside{overflow-y:visible}}
 .hi-placeholder {display:flex;flex-direction:column;justify-content:center;align-items:center;gap:12px;min-height:175px;padding:20px;color:var(--muted);border:1px dashed var(--line);border-radius:16px;font-size:13px}
 
-.hi-paint {display:grid;gap:12px}
+.hi-paint {display:flex;flex-direction:column;flex:1 1 0;min-height:0;overflow:hidden;gap:12px}
+.hi-studio-grid section>.flex,.hi-paint-heading,.hi-paint-tools{flex:none}
+.preview-surface{position:relative;overflow:hidden}
+.paint-stage{flex:1 1 0;min-height:0;contain:size layout paint;border-radius:15px}
+.preview-surface>canvas{display:block;position:absolute;inset:0;width:100%;height:100%;margin:0}
 .hi-paint-heading,.hi-paint-row,.hi-gradient,.hi-paint-row label {display:flex;align-items:center;gap:8px}
 .hi-paint-heading {justify-content:space-between;font-size:13px}
 .hi-paint-heading output {font-size:11px;color:var(--muted)}
-.hi-paint .hi-large {cursor:crosshair;touch-action:none;height:clamp(155px,34vh,460px);aspect-ratio:auto}
+.hi-paint .hi-large {cursor:crosshair;touch-action:none}
 .hi-paint-tools {display:grid;gap:10px}
 .hi-paint-row {flex-wrap:wrap;font-size:12px}
 .hi-paint-row svg {width:14px;height:14px}
@@ -123,7 +125,6 @@ option {background:var(--field);color:var(--ink)}
   .hi-studio-grid {gap:14px}
   .hi-studio-grid section {padding:14px;gap:8px}
   .hi-paint {gap:8px}
-  .hi-paint .hi-large {height:clamp(150px,30vh,240px)}
 }
 @media(prefers-reduced-motion:no-preference){
   @keyframes hi-enter {from{opacity:0;transform:translateY(4px)} to{opacity:1;transform:translateY(0)}}

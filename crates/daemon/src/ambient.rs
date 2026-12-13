@@ -25,6 +25,15 @@ const GATE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 /// Pure gate: true when `AmbientScreen` is the active global effect or the
 /// effect override of any mapped device. Unit-testable without Win32.
 pub fn ambient_selected(cfg: &HaloConfig) -> bool {
+    if cfg.room.strips.iter().any(|s| {
+        s.connect
+            && !s.hidden
+            && s.power
+            && !s.sync
+            && s.effect == halo_core_types::room::RoomEffect::Ambient
+    }) {
+        return true;
+    }
     if matches!(cfg.active_effect, EffectSpec::AmbientScreen { .. }) {
         return true;
     }

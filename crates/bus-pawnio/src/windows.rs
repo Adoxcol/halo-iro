@@ -313,6 +313,62 @@ impl Controller {
         }
         self.ioctl(0x841, &input, out)
     }
+    // Restrict these transactions to lighting addresses. No SPD (50-57), MR11 or PMIC.
+    pub fn dimm_read(
+        &self,
+        _guard: &BusGuard,
+        a: u8,
+        r: u8,
+        word: bool,
+    ) -> Result<u16, PawnIoError> {
+        if !matches!((a,r,word),(0x18..=0x1f|0x58..=0x5f,0x40|0x42..=0x44|0xa0..=0xaf,false)|
+            (0x20..=0x23|0x39..=0x3c,0x81|0xa0..=0xaf,false)|(0x58..=0x67,1..=4|6,true))
+        {
+            return Err(io("Invalid DIMM query"));
+        }
+        let mut data = [0];
+        self.call(
+            "ioctl_smbus_xfer",
+            &[a.into(), 1, r.into(), if word { 3 } else { 2 }],
+            &mut data,
+        )?;
+        u16::try_from(data[0]).map_err(io)
+    }
+    pub fn dimm_write(
+        &self,
+        _guard: &BusGuard,
+        a: u8,
+        r: u8,
+        value: u16,
+        word: bool,
+    ) -> Result<(), PawnIoError> {
+        let allowed = match (a, r, word) {
+            (0x18..=0x1f | 0x58..=0x5f, 0x90..=0xaf, true) => true,
+            (0x18..=0x1f | 0x58..=0x5f, 0x61 | 0x21 | 0xa4 | 0xa6, false) => value == 0,
+            (0x18..=0x1f | 0x58..=0x5f, 0xb0..=0xb2, false) => true,
+            (0x58..=0x67, 8, false) => matches!(value, 0x53 | 0x44),
+            (0x58..=0x67, 9 | 0x20 | 0x50..=0x73, false) => true,
+            (0x20..=0x23 | 0x39..=0x3c, 0, true) => {
+                matches!(value.swap_bytes(),0x1025..=0x102a|0x1030..=0x1035|0x820f|0x82ee..=0x82f0|0x8300..=0x8307|0x8340..=0x8347|0x8380..=0x8387)
+            }
+            (0x20..=0x23 | 0x39..=0x3c, 1, false) => true,
+            _ => false,
+        };
+        if !allowed || (!word && value > 255) {
+            return Err(io("Invalid DIMM lighting command"));
+        }
+        self.call(
+            "ioctl_smbus_xfer",
+            &[
+                a.into(),
+                0,
+                r.into(),
+                if word { 3 } else { 2 },
+                value.into(),
+            ],
+            &mut [],
+        )
+    }
     /// Read-only RAM catalog probes. No selector writes, address assignment,
     /// PMIC access or SPD hub transactions. Guard is mandatory at the API boundary.
     pub fn read_catalog(&self, _guard: &BusGuard, a: u8, r: u8) -> Result<u8, PawnIoError> {

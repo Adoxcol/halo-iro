@@ -155,6 +155,7 @@ pub struct Lighting {
     target_screen: Option<ScreenGrid>,
     elapsed: f64,
     scene_time: f64,
+    pub audio: [f32; 8],
     static_ambient: StaticAmbient,
     /// Ring buffer of recent sanitized write outcomes for diagnostics.
     recent: std::collections::VecDeque<WriteRecord>,
@@ -191,6 +192,18 @@ fn classify(
         );
     }
     if d.requires_pawnio || d.bus == DeviceBus::SmbusPawnIo {
+        if d.id.starts_with("dimm-") {
+            return (
+                format!(
+                    "{} {} ({})",
+                    d.vendor,
+                    d.model,
+                    d.id.trim_start_matches("dimm-")
+                ),
+                Category::Ram,
+                true,
+            );
+        }
         let generation = if d.model.contains("010") && d.model.starts_with("DIMM_") {
             "ENE"
         } else if d.model.contains("DDR5") || info.hardware_label.contains("DDR5") {
@@ -300,15 +313,25 @@ impl Lighting {
                 Err(e) => eprintln!("X870 discovery: {e}"),
             }
         }
-        crate::boards::discover(&api, &yielded, &mut claimed, &mut devices);
-        devices.extend(crate::gpu::detect(gpu_log));
+        if config.experimental_devices {
+            crate::boards::discover(&api, &yielded, &mut claimed, &mut devices);
+            crate::qmk_via::discover(&api, &yielded, &mut claimed, &mut devices);
+        }
+        devices.extend(crate::gpu::detect_configured(
+            gpu_log,
+            config.experimental_devices,
+        ));
         if config.pawnio_opt_in {
-            match crate::ene_ram::discover(true, ram_log) {
+            match crate::ene_ram::discover_configured(true, ram_log, config.experimental_devices) {
                 Ok(dimms) => devices.extend(dimms),
                 Err(e) => ram_log.push(format!("RAM discovery: {e}")),
             }
         }
-        let peripherals = crate::peripherals::discover(&api, &yielded);
+        let peripherals = crate::peripherals::discover(&api, &|v, p| {
+            yielded(v, p)
+                || claimed.contains(&format!("{v:04x}:{p:04x}"))
+                || (!config.experimental_devices && crate::registry::peripheral(v, p).is_none())
+        });
         for device in &peripherals {
             if let Some(vidpid) = hid_vid_pid(device.descriptor().id.as_str()) {
                 claimed.push(vidpid);
@@ -460,6 +483,7 @@ impl Lighting {
             target_screen: None,
             elapsed: 0.,
             scene_time: 0.,
+            audio: [0.; 8],
             static_ambient: StaticAmbient::default(),
             gpu_diagnostics: vec![],
             ram_diagnostics: vec![],
@@ -657,6 +681,59 @@ impl Lighting {
         }
     }
 
+    pub fn room_sample(&self, pt: Option<halo_core_types::Point2D>) -> Color {
+        let cfg = &self.config;
+        let globals = halo_effect_engine::RenderGlobals {
+            primary: cfg.primary_color,
+            secondary: cfg.secondary_color,
+            brightness: 1.,
+            speed: 1.,
+        };
+        let sample = if pt.is_none()
+            && matches!(
+                cfg.active_effect,
+                halo_core_types::EffectSpec::AmbientScreen { .. }
+            ) {
+            self.screen.as_ref().and_then(ScreenGrid::average)
+        } else {
+            None
+        };
+        sample
+            .unwrap_or_else(|| {
+                halo_effect_engine::sample_live(
+                    pt.unwrap_or_default(),
+                    &cfg.active_effect,
+                    self.scene_time as f32,
+                    &globals,
+                    self.screen.as_ref(),
+                    &self.audio,
+                )
+            })
+            .scale(cfg.brightness)
+    }
+    pub fn room_ambient(&self) -> Option<Color> {
+        self.screen.as_ref().and_then(ScreenGrid::average)
+    }
+    pub fn room_level(&self) -> f32 {
+        if self.blackout {
+            0.
+        } else {
+            self.idle_scale
+        }
+    }
+    pub fn preview_field(&self) -> Option<Vec<Color>> {
+        if !matches!(
+            self.config.active_effect,
+            halo_core_types::EffectSpec::AmbientScreen { .. }
+        ) {
+            return None;
+        }
+        self.screen.as_ref().map(|grid| {
+            (0..144)
+                .map(|i| grid.sample((i % 16) as f32 / 15., (i / 16) as f32 / 8.))
+                .collect()
+        })
+    }
     pub fn preview(&self) -> (f64, f32, HashMap<String, Vec<Color>>) {
         let mut frames = HashMap::new();
         for ch in &self.channels {
@@ -727,7 +804,8 @@ impl Lighting {
             || m.hidden
             || !m.enabled
             || ch.is_webhid_peripheral
-            || m.sync_mode == Some(DeviceSyncMode::StaticOnly)
+            || (m.sync_mode == Some(DeviceSyncMode::StaticOnly)
+                && !m.device_id.starts_with("qmk-via-"))
             || self.failed.contains(&m.device_id)
             || (ch.requires_pawnio && !self.config.pawnio_opt_in)
         {
@@ -863,13 +941,14 @@ impl Lighting {
                 } else {
                     self.screen.as_ref()
                 };
-                let colors = CanvasRenderer::new().render_with_screen(
+                let colors = CanvasRenderer::new().render_live(
                     m,
                     &effect,
                     self.identify.as_ref(),
                     t,
                     &globals,
                     screen,
+                    &self.audio,
                 );
                 (self.last.get(&key) != Some(&colors)).then_some(colors)
             } else if self.blackout && !self.last.contains_key(&key) {
@@ -935,6 +1014,9 @@ impl Lighting {
                             match result {
                                 Ok(true) => WriteOutcome::Sent,
                                 Ok(false) => WriteOutcome::Pended,
+                                Err(halo_core_types::DeviceError::TransientIo(_)) => {
+                                    WriteOutcome::Pended
+                                }
                                 Err(e) => {
                                     failed.insert(w.device_id.clone());
                                     WriteOutcome::Failed(e.to_string())

@@ -3,6 +3,7 @@
 mod config_store;
 pub use config_store::ConfigStore;
 pub mod ipc;
+pub mod room;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -550,10 +551,28 @@ pub struct Handoff {
     pub speed: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicMode {
+    Spectrum,
+    BassPulse,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicColorStyle {
+    Rainbow,
+    PrimarySecondary,
+}
+
 /// Active lighting effect configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EffectSpec {
+    Music {
+        sensitivity: f32,
+        mode: MusicMode,
+        color_style: MusicColorStyle,
+    },
     /// Physical LED order, independent of the channel's canvas transform.
     CustomLeds {
         per_led_colors: Vec<Color>,
@@ -711,6 +730,9 @@ pub struct HaloConfig {
     pub prompt_admin_on_launch: bool,
     #[serde(default = "default_true")]
     pub keep_hardware_animating_on_quit: bool,
+    #[serde(default = "default_true")]
+    pub experimental_devices: bool,
+    pub room: room::Room,
     pub pawnio_opt_in: bool,
     pub target_fps: u32,
     pub active_effect: EffectSpec,
@@ -777,6 +799,8 @@ impl Default for HaloConfig {
             onboarding_completed: false,
             prompt_admin_on_launch: true,
             keep_hardware_animating_on_quit: true,
+            experimental_devices: true,
+            room: room::Room::default(),
             pawnio_opt_in: false,
             target_fps: 60,
             active_effect: EffectSpec::default(),

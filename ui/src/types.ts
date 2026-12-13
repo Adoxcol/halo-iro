@@ -12,6 +12,7 @@ export type DeviceTemplate =
 
 export type EffectKind =
   | 'custom_leds'
+  | 'music'
   | 'rainbow_cycle'
   | 'pastel_diffusion'
   | 'spectrum_wave'

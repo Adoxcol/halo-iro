@@ -110,6 +110,14 @@ struct Device {
     descriptor: DeviceDescriptor,
 }
 fn candidate(vid: u16, pid: u16, iface: i32, page: u16, usage: u16) -> bool {
+    if let Some(binding) = crate::registry::hid_binding(vid, pid, iface, page, usage) {
+        if matches!(
+            (vid, binding.6),
+            (0x1532, "DetectRazerControllers") | (0x046d, "DetectLogitechWired")
+        ) {
+            return true;
+        }
+    }
     if crate::registry::peripheral(vid, pid).is_none() {
         return false;
     }
@@ -345,6 +353,9 @@ mod tests {
             rival(2, Color { r: 1, g: 2, b: 3 }),
             [0, 5, 0, 2, 1, 2, 3, 100]
         );
+        assert!(candidate(0x046d, 0xc083, 1, 0xff00, 2));
+        assert!(!candidate(0x046d, 0xc083, 2, 0xff00, 2));
+        assert!(candidate(0x1532, 0x0203, 2, 1, 2));
         assert!(!candidate(0x1532, 0xbf, 1, 1, 0));
         assert!(!candidate(0x046d, 0xffff, 1, 0xff00, 2));
         assert!(!candidate(0x1038, 0x184c, 0, 1, 2));

@@ -39,7 +39,7 @@ export function About({desktop}:{desktop:boolean}) {
   return <section className="frosted-panel rounded-xl max-w-2xl mx-auto p-7 space-y-6 text-sm leading-relaxed">
     <header className="flex gap-4 items-center">
       <HaloEmblem size={50}/>
-      <div><h2 className="font-display text-2xl">halo-iro v0.1 (Beta)</h2>
+      <div><h2 className="font-display text-2xl">halo-iro v0.5 (Beta)</h2>
         <p className="hi-note">RGB lighting for Windows</p></div>
     </header>
     <p>Arrange your devices on the canvas the way they sit on your desk. Pick one scene for everything, or give individual devices their own colors. You can close the window and change scenes from the tray.</p>

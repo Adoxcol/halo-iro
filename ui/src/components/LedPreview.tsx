@@ -1,39 +1,19 @@
 import React,{memo,useLayoutEffect,useMemo,useRef,useState} from 'react';
-import {Pipette,PaintBucket,Undo2,Eraser} from 'lucide-react';
+import {Pipette,PaintBucket,Undo2,Redo2,Eraser,Brush,BoxSelect,FlipHorizontal2,Trash2} from 'lucide-react';
+import {sizePreview} from './previewSurface';
 import {sample,scale,type Globals} from '../effects';
-import {black,fromHex,gradient,strokeHits,toHex,type Point} from '../painting';
+import {black,fromHex,gradient,strokeHits,mirrorIndices,boxHits,toHex,type Point} from '../painting';
 import type {Color,Effect,HaloConfig} from '../settings';
 import type {ChannelMapping} from '../types';
 import {keyOf} from './DevicePanel';
 
-export type Preview={offset:number;rate:number;scale:number;colors:Record<string,Color[]>};
+export type Preview={bands?:number[];grid?:Color[]|null;offset:number;rate:number;scale:number;colors:Record<string,Color[]>};
 type Props={dev:ChannelMapping;scene:Effect;globals:Globals;enabled:boolean;large:boolean;
   frames:React.MutableRefObject<Preview>;override?:NonNullable<HaloConfig['device_overrides']>[string];
   paint?:(colors:Color[])=>void};
 const swatches=['#fff5df','#ff8193','#ffb675','#f4df68','#67deb3','#63cdff','#8798ff','#bf8cff','#ff90cb','#000000'];
 
-function layout(dev:ChannelMapping,large:boolean){
-  const world=generateLedPositions(dev);
-  const local=generateLedPositions({...dev,rotation_deg:0,scale:1,position:{x:.5,y:.5}});
-  const keyboard=dev.category==='keyboard'||dev.template==='keyboard';
-  const ram=dev.category==='ram'||dev.template==='ram_stick';
-  const fan=['case_fans','aio_cooler'].includes(dev.category??'')||['mirrored_fan_hub','case_fan','aio_pump'].includes(dev.template);
-  const count=large?world.length:Math.min(world.length,keyboard?96:fan?24:26);
-  const xs=local.map(p=>p.x),ys=local.map(p=>p.y);
-  const left=Math.min(...xs),top=Math.min(...ys),w=Math.max(...xs)-left,h=Math.max(...ys)-top;
-  const angle=(dev.rotation_deg??0)*Math.PI/180;
-  const dots=Array.from({length:count},(_,i)=>{
-    const index=Math.floor(i*world.length/count);
-    const pt=local[index];
-    const mapped=keyboard||dev.physical_positions?.length===dev.led_count;
-    const theta=2*Math.PI*i/count+angle;
-    const f=count===1?0:i/(count-1)-.5;
-    const x=mapped?(w ? 0.06+(pt.x-left)*.88/w:.5):fan ? 0.5+Math.cos(theta)*.21:.5+f*(ram?-.42*Math.sin(angle):.86*Math.cos(angle));
-    const y=mapped?(h ? 0.12+(pt.y-top)*.76/h:.5):fan ? 0.5+Math.sin(theta)*.39:.5+f*.8*(ram?Math.cos(angle):Math.sin(angle));
-    return {x,y,index,pt:world[index]};
-  });
-  return {dots,keyboard,fan,ram};
-}
+import {geometry,drawCase,drawLight,type Layout} from './hardware';
 
 function fromOutput(c:Color, intensity:number):Color {
   const channel=(v:number)=>Math.min(255,Math.round(v/intensity));
@@ -41,34 +21,42 @@ function fromOutput(c:Color, intensity:number):Color {
 }
 
 export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,large,frames,override,paint}:Props){
+  const stage=useRef<HTMLDivElement>(null);
   const canvas=useRef<HTMLCanvasElement>(null);
-  const {dots,keyboard,fan,ram}=useMemo(()=>layout(dev,large),[dev,large]);
+  const world=useMemo(()=>generateLedPositions(dev),[dev]);
   const key=keyOf(dev);
   const fixed=(dev.sync_mode??dev.default_sync_mode)==='static_only';
   const spec=override?.effect_override??scene;
   const custom=spec.kind==='custom_leds'&&!override?.color_override;
   const [brush,setBrush]=useState('#bf8cff');
   const [end,setEnd]=useState('#67deb3');
-  const [pick,setPick]=useState(false);
+  const [tool,setTool]=useState<'brush'|'erase'|'box'|'pick'>('brush');
+  const [mirror,setMirror]=useState(false);
+  const [hex,setHex]=useState(brush);
+  const [redoCount,setRedoCount]=useState(0);
+  const future=useRef<Color[][]>([]);
+  const box=useRef<{a:Point;b:Point}>();
+  const pick=tool==='pick';
+  function ink(value:string){setHex(value);setBrush(value);setTool('brush')}
   const [undoCount,setUndoCount]=useState(0);
   const history=useRef<Color[][]>([]);
   const raw=useRef<Color[]>([]);
   const stroke=useRef<{id:number;last:Point;colors:Color[];dirty:boolean;sent:number}|null>(null);
-  const hit=useRef({points:[] as Point[],radius:10});
+  const hit=useRef<Layout>(useMemo(()=>geometry(dev,1,1),[dev]));
   const redraw=useRef<()=>void>(()=>{});
   const cursor=useRef(-1);
   const caption=useRef<HTMLOutputElement>(null);
-  const count=dots.length;
+  const count=world.length;
 
   useLayoutEffect(()=>{
-    history.current=[];setUndoCount(0);
+    history.current=[];future.current=[];box.current=undefined;setRedoCount(0);setUndoCount(0);
     stroke.current=null;cursor.current=-1;
   },[key,count]);
   useLayoutEffect(()=>{
-    const el=canvas.current!;
+    const el=canvas.current!, host=stage.current!;
     const ctx=el.getContext('2d');
     if(!ctx)return;
-    let raf=0,visible=true,width=0,height=0,size=0;
+    let raf=0,visible=true,width=0,height=0,dpr=1;
     let last:Preview|undefined;
     const moving=enabled&&!fixed&&!override?.color_override&&!['solid_color','static_color','custom_leds'].includes(spec.kind);
     const unit={...globals,speed:1};
@@ -81,44 +69,36 @@ export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,larg
       last=live;
       const t=now/1000*live.rate+live.offset;
       const intensity=globals.brightness*(override?.brightness_override??1)*live.scale;
+      ctx.setTransform(dpr,0,0,dpr,0,0);
       ctx.clearRect(0,0,width,height);
       const breath=spec.kind==='breathing_halo'?sample(0,0,spec,t,unit):null;
-      const half=size/2,dy=keyboard?half*.8:half;
+      const layout=hit.current;
+      drawCase(ctx,layout);
       for(let i=0;i<count;i++){
-        const {index,pt}=dots[i],{x,y}=hit.current.points[i];
+        const pt=world[i],index=i;
         const color=draft?.[index]??override?.color_override??(spec.kind==='custom_leds'
           ?spec.per_led_colors[index]??black
-          :fixed&&spec.kind!=='static_color'?globals.primary:breath??sample(pt.x,pt.y,spec,t,unit));
+          :fixed&&spec.kind!=='static_color'?globals.primary:breath??sample(spec.kind==='rainbow_cycle'&&count>1?i/count:pt.x,pt.y,spec,t,unit,live.bands,live.grid));
         const c=(!draft&&!custom&&sent?.[index])||scale(color,intensity);
         // Keep brush colors unscaled so repeated edits never compound brightness.
         if(large)raw.current[i]=!draft&&!fixed&&spec.kind==='ambient_screen'&&sent?.[index]&&intensity>0
           ?fromOutput(sent[index],intensity):scale(color,1);
-        const fill=enabled?'rgb('+c.r+','+c.g+','+c.b+')':'#282737';
-        ctx.fillStyle=fill;
-        if(large&&count<100){ctx.shadowBlur=10;ctx.shadowColor=fill}
-        ctx.beginPath();
-        ctx.roundRect(x-half,y-dy,size,dy*2,keyboard?size*.2:size*.45);
-        ctx.fill();
-        ctx.shadowBlur=0;
-        if(large){
-          ctx.lineWidth=cursor.current===i?2:1;
-          ctx.strokeStyle=cursor.current===i?'#fff':'#ffffff38';
-          ctx.stroke();
-        }
+        drawLight(ctx,layout,i,enabled?c:black,large&&cursor.current===i);
+      }
+      if(box.current){
+        const {a,b}=box.current;
+        ctx.fillStyle='#c8c1ff44';ctx.strokeStyle='#e7e2ff';ctx.lineWidth=1;
+        ctx.fillRect(a.x,a.y,b.x-a.x,b.y-a.y);ctx.strokeRect(a.x,a.y,b.x-a.x,b.y-a.y);
       }
     };
     const resize=()=>{
-      width=el.clientWidth;height=el.clientHeight;
-      const ratio=Math.min(2,window.devicePixelRatio||1);
-      el.width=Math.round(width*ratio);el.height=Math.round(height*ratio);
-      ctx.setTransform(ratio,0,0,ratio,0,0);
-      const spacing=keyboard?Math.min(width/18,height/8):fan?Math.min(width*.4,height*.76)*Math.PI/count:
-        ram?height*.8/count:Math.hypot(width*.86*Math.cos((dev.rotation_deg??0)*Math.PI/180),height*.8*Math.sin((dev.rotation_deg??0)*Math.PI/180))/count;
-      size=large?Math.max(3,Math.min(32,spacing*.83)):keyboard?4:5;
-      hit.current={points:dots.map(p=>({x:p.x*width,y:p.y*height})),radius:Math.max(2,Math.min(spacing*.49,size*.65+4))};
+      dpr=window.devicePixelRatio||1;
+      ({width,height}=sizePreview(host,el,dpr));
+      if(!width||!height)return;
+      hit.current=geometry(dev,width,height);
       draw(performance.now(),true);
     };
-    const loop=(now:number)=>{if(visible){draw(now);raf=requestAnimationFrame(loop)}};
+    const loop=(now:number)=>{if(visible){if(dpr!==(window.devicePixelRatio||1))resize();else draw(now);raf=requestAnimationFrame(loop)}};
     const observer=new ResizeObserver(resize);
     const visibility=new IntersectionObserver(([entry])=>{
       visible=entry.isIntersecting;
@@ -126,19 +106,29 @@ export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,larg
       if(visible){draw(performance.now(),true);raf=requestAnimationFrame(loop)}
     });
     redraw.current=()=>draw(performance.now(),true);
-    resize();observer.observe(el);visibility.observe(el);
+    resize();observer.observe(host);visibility.observe(host);
     return ()=>{observer.disconnect();visibility.disconnect();cancelAnimationFrame(raf)};
-  },[dots,count,keyboard,fan,ram,dev,large,enabled,frames,globals,override,spec,key,fixed,custom]);
+  },[world,count,dev,large,enabled,frames,globals,override,spec,key,fixed,custom]);
 
   function remember(){
+    future.current=[];setRedoCount(0);
     history.current=[...history.current.slice(-39),raw.current.slice(0,count)];
     setUndoCount(history.current.length);
   }
-  function fill(colors:Color[]){remember();setPick(false);paint?.(colors)}
-  function undo(){
-    const colors=history.current.pop();
-    if(colors)paint?.(colors);
-    setUndoCount(history.current.length);
+  function apply(colors:Color[]){raw.current=colors;paint?.(colors)}
+  function fill(colors:Color[]){remember();apply(colors)}
+  function undo(redo=false){
+    const source=redo?future:history,target=redo?history:future;
+    const colors=source.current.pop();
+    if(colors){target.current.push(raw.current.slice(0,count));apply(colors)}
+    setUndoCount(history.current.length);setRedoCount(future.current.length);
+  }
+  function mirrored(indices:number[]){
+    return mirror?mirrorIndices(hit.current.points,indices,hit.current.center,hit.current.kind==='ram'):indices;
+  }
+  function at(pt:Point){
+    const {points,radius}=hit.current;
+    return points.findIndex(c=>Math.abs(pt.x-c.x)<=Math.max(c.w/2,radius)&&Math.abs(pt.y-c.y)<=Math.max(c.h/2,radius));
   }
   function pos(e:React.PointerEvent<HTMLCanvasElement>){
     const rect=e.currentTarget.getBoundingClientRect();
@@ -153,13 +143,16 @@ export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,larg
   function mark(pt:Point){
     const s=stroke.current;
     if(!s)return;
+    if(box.current){box.current.b=pt;redraw.current();return}
     const indices=strokeHits(hit.current.points,s.last,pt,hit.current.radius);
+    const target=at(pt);
+    if(target>=0&&!indices.includes(target))indices.push(target);
     s.last=pt;
     if(!indices.length)return;
     if(!s.dirty)remember();
     s.dirty=true;
-    const c=fromHex(brush);
-    for(const i of indices)s.colors[i]=c;
+    const c=tool==='erase'?black:fromHex(brush);
+    for(const i of mirrored(indices))s.colors[i]=c;
     redraw.current();
     // Keep the last stroke local on profile-backed WebHID peripherals.
     if(!dev.is_webhid_peripheral&&performance.now()-s.sent>=85){
@@ -170,27 +163,38 @@ export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,larg
     const s=stroke.current;
     if(!s||s.id!==e.pointerId)return;
     stroke.current=null;
-    if(s.dirty)paint?.(s.colors);
+    if(box.current){
+      const {a,b}=box.current;box.current=undefined;
+      const indices=mirrored(boxHits(hit.current.points,a,b));
+      if(indices.length&&e.type!=='pointercancel'){
+        remember();
+        for(const i of indices)s.colors[i]=fromHex(brush);
+        s.dirty=true;
+      }
+      redraw.current();
+    }
+    if(s.dirty)apply(s.colors);
   }
-  const surface=<canvas ref={canvas} className={'hi-diagram'+(large?' hi-large':'')}
+  const surface=<canvas ref={canvas} className={large?'hi-large':undefined}
     aria-label={large?'Paint LEDs. Use arrow keys to select, then Space to paint.':'Live LED preview'}
     tabIndex={large?0:undefined}
     onKeyDown={!large?undefined:e=>{
-      if(e.ctrlKey&&e.key==='z'){e.preventDefault();undo();return}
+      if(e.ctrlKey&&['z','y'].includes(e.key.toLowerCase())){e.preventDefault();undo(e.shiftKey||e.key==='y');return}
       if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){
         e.preventDefault();
         highlight(cursor.current<0?0:(cursor.current+count+(['ArrowLeft','ArrowUp'].includes(e.key)?-1:1))%count);
       }else if(e.key===' '||e.key==='Enter'){
         e.preventDefault();const i=Math.max(0,cursor.current);highlight(i);
-        if(pick){setBrush(toHex(raw.current[i]));setPick(false)}
-        else{const colors=raw.current.slice(0,count);colors[i]=fromHex(brush);fill(colors)}
+        if(pick){ink(toHex(raw.current[i]))}
+        else{const colors=raw.current.slice(0,count);for(const j of mirrored([i]))colors[j]=tool==='erase'?black:fromHex(brush);fill(colors)}
       }
     }}
     onPointerDown={!large?undefined:e=>{
       if(!e.isPrimary||e.button!==0)return;
       const pt=pos(e);
-      const [i]=strokeHits(hit.current.points,pt,pt,hit.current.radius);
-      if(pick){if(i!==undefined){setBrush(toHex(raw.current[i]));setPick(false)}return}
+      const i=at(pt);
+      if(pick){if(i>=0)ink(toHex(raw.current[i]));return}
+      if(tool==='box')box.current={a:pt,b:pt};
       e.currentTarget.setPointerCapture(e.pointerId);
       stroke.current={id:e.pointerId,last:pt,colors:raw.current.slice(0,count),dirty:false,sent:performance.now()};
       mark(pt);
@@ -198,25 +202,33 @@ export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,larg
     onPointerMove={!large?undefined:e=>{
       const pt=pos(e);
       if(stroke.current?.id===e.pointerId)mark(pt);
-      highlight(strokeHits(hit.current.points,pt,pt,hit.current.radius)[0]??-1);
+      highlight(at(pt));
     }}
     onPointerLeave={!large?undefined:()=>highlight(-1)}
     onPointerUp={finish} onLostPointerCapture={finish} onPointerCancel={finish}/>;
-  if(!large)return surface;
+  if(!large)return <div className="hi-diagram preview-surface" ref={stage}>{surface}</div>;
   return <>
     <div className="hi-paint-heading">
       <strong>{pick?'Pick a color':custom?'Custom LEDs':'Paint LEDs'}</strong>
       <output ref={caption} className="font-mono" aria-live="polite"/>
     </div>
-    {surface}
+    <div ref={stage} className="preview-surface paint-stage">{surface}</div>
     <div className="hi-paint-tools">
       <div className="hi-paint-row">
-        <label>Brush <input type="color" aria-label="Brush color" value={brush} onChange={e=>{setPick(false);setBrush(e.target.value)}}/></label>
+        <label>Brush <input type="color" aria-label="Brush color" value={brush} onChange={e=>{ink(e.target.value)}}/></label>
+        <input className="hex" aria-label="Brush hex" maxLength={7} value={hex} onBlur={()=>setHex(brush)} onChange={e=>{
+          const value=e.target.value;setHex(value);
+          if(/^#?[0-9a-f]{6}$/i.test(value))ink('#'+value.replace('#','').toLowerCase());
+        }}/>
         {swatches.map(hex=><button key={hex} className="hi-swatch" style={{background:hex}} title={hex} aria-label={'Use '+hex}
-          aria-pressed={brush===hex} onClick={()=>{setPick(false);setBrush(hex)}}/>)}
+          aria-pressed={brush===hex} onClick={()=>{ink(hex)}}/>)}
       </div>
       <div className="hi-paint-row">
-        <button className="hi-action" aria-pressed={pick} onClick={()=>setPick(!pick)}><Pipette/>Eyedropper</button>
+        {([['brush',Brush,'Brush'],['box',BoxSelect,'Box select'],['erase',Eraser,'Eraser'],['pick',Pipette,'Eyedropper']] as const).map(([k,Icon,name])=>
+          <button key={k} className="hi-action" aria-pressed={tool===k} onClick={()=>setTool(k)}><Icon/>{name}</button>)}
+        <button className="hi-action" aria-pressed={mirror} onClick={()=>setMirror(!mirror)}><FlipHorizontal2/>Mirror</button>
+      </div>
+      <div className="hi-paint-row">
         <button className="hi-action" onClick={()=>fill(Array(count).fill(fromHex(brush)))}><PaintBucket/>Paint All</button>
         <div className="hi-gradient">
           <input type="color" value={end} title="Gradient end color" aria-label="Gradient end color" onChange={e=>setEnd(e.target.value)}/>
@@ -225,10 +237,11 @@ export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,larg
             <span style={{background:'linear-gradient(90deg,'+brush+','+end+')'}}/> Gradient Fill
           </button>
         </div>
-        <button className="hi-action" disabled={!undoCount} onClick={undo}><Undo2/>Undo</button>
-        <button className="hi-action" onClick={()=>fill(Array(count).fill(black))}><Eraser/>Clear</button>
+        <button className="hi-action" disabled={!undoCount} onClick={()=>undo()}><Undo2/>Undo</button>
+        <button className="hi-action" disabled={!redoCount} onClick={()=>undo(true)}><Redo2/>Redo</button>
+        <button className="hi-action" onClick={()=>fill(Array(count).fill(black))}><Trash2/>Clear</button>
       </div>
-      <p className="hi-note">{pick?'Choose an LED to sample its color.':'Click or drag to paint. '+(dev.is_webhid_peripheral?'This device updates when you release the brush.':'Changes apply automatically.')}</p>
+      <p className="hi-note">{tool==='box'?'Drag a box to paint the selected LEDs on release.':pick?'Choose an LED to sample its color.':'Click or drag to paint. '+(dev.is_webhid_peripheral?'This device updates when you release the brush.':'Changes apply automatically.')}</p>
     </div>
   </>;
 });

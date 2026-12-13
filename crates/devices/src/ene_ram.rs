@@ -201,31 +201,44 @@ impl<B: EneBus> RgbDevice for EneRamDriver<B> {
 pub fn open(opted_in: bool) -> Result<Vec<Box<dyn RgbDevice>>, PawnIoError> {
     discover(opted_in, &mut vec![])
 }
-#[cfg(windows)]
 pub fn discover(
     opted_in: bool,
+    log: &mut Vec<String>,
+) -> Result<Vec<Box<dyn RgbDevice>>, PawnIoError> {
+    discover_configured(opted_in, log, true)
+}
+#[cfg(windows)]
+pub fn discover_configured(
+    opted_in: bool,
     diagnostics: &mut Vec<String>,
+    experimental: bool,
 ) -> Result<Vec<Box<dyn RgbDevice>>, PawnIoError> {
     let bus = Arc::new(halo_bus_pawnio::Controller::open(opted_in)?);
     let mut devices: Vec<Box<dyn RgbDevice>> = Vec::new();
     for addr in 0x70..=0x76 {
-        if let Some(d) = EneRamDriver::probe(bus.clone(), addr)? {
-            devices.push(Box::new(d));
+        match EneRamDriver::probe(bus.clone(), addr) {
+            Ok(Some(d)) => devices.push(Box::new(d)),
+            Err(e) => diagnostics.push(format!("ENE {addr:#x}: {e}")),
+            _ => (),
         }
+    }
+    if experimental {
+        devices.extend(crate::dimms::discover(&bus, diagnostics));
     }
     diagnostics.extend(
         devices
             .iter()
             .map(|d| format!("{} {}", d.descriptor().id, d.descriptor().model)),
     );
-    diagnostics.extend(crate::registry::ram_candidates(|a, r| {
-        let guard = halo_bus_pawnio::BusGuard::acquire().ok()?;
-        bus.read_catalog(&guard, a, r).ok()
-    }));
+
     Ok(devices)
 }
 #[cfg(not(windows))]
-pub fn discover(_: bool, _: &mut Vec<String>) -> Result<Vec<Box<dyn RgbDevice>>, PawnIoError> {
+pub fn discover_configured(
+    _: bool,
+    _: &mut Vec<String>,
+    _: bool,
+) -> Result<Vec<Box<dyn RgbDevice>>, PawnIoError> {
     Err(PawnIoError::NotInstalled)
 }
 

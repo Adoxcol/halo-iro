@@ -112,6 +112,44 @@ async fn named_pipe_ipc_end_to_end() {
     assert_eq!(config["pawnio_opt_in"], false);
     assert_eq!(config["active_effect"]["kind"], "pastel_diffusion");
 
+    // Hidden strips retain their settings. Forgetting a strip also updates the persisted groups.
+    let address = "AABBCCDDEE01";
+    let other = "AABBCCDDEE02";
+    rpc(&pipe,501,"set_room",json!({"room":{"strips":[{"address":address,"connect":true,"name":"Desk"},{"address":other}],
+        "groups":[{"name":"All","members":[address,other]},{"name":"Desk","members":[address]}]}})).await.unwrap();
+    for hidden in [true, false] {
+        let result = rpc(
+            &pipe,
+            502,
+            "set_ble_hidden",
+            json!({"address":address,"hidden":hidden}),
+        )
+        .await
+        .unwrap();
+        let light = &result["room"]["strips"][0];
+        assert_eq!(light["hidden"], hidden);
+        assert_eq!(light["connect"], false);
+        assert_eq!(light["name"], "Desk");
+        let saved = rpc(&pipe, 503, "load_config", json!({})).await.unwrap();
+        assert_eq!(saved["room"], result["room"]);
+    }
+    let result = rpc(&pipe, 504, "remove_ble_light", json!({"address":address}))
+        .await
+        .unwrap();
+    let saved = rpc(&pipe, 505, "load_config", json!({})).await.unwrap();
+    assert_eq!(saved["room"], result["room"]);
+    assert_eq!(saved["room"]["strips"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["room"]["groups"][0]["members"], json!([other]));
+    assert_eq!(saved["room"]["groups"][1]["members"], json!([]));
+    assert!(
+        rpc(&pipe, 506, "remove_ble_light", json!({"address":address}))
+            .await
+            .is_err()
+    );
+    rpc(&pipe, 507, "set_room", json!({"room":{}}))
+        .await
+        .unwrap();
+
     let channels = rpc(&pipe, 2, "get_channels", json!({})).await.unwrap();
     let channels = channels.as_array().expect("get_channels returns an array");
     assert!(
@@ -231,6 +269,21 @@ async fn named_pipe_ipc_end_to_end() {
     assert_eq!(
         rpc(&pipe, 115, "load_config", json!({})).await.unwrap()["onboarding_completed"],
         true
+    );
+    let music = json!({"kind":"music","mode":"bass_pulse","color_style":"primary_secondary","sensitivity":1.5});
+    rpc(&pipe, 119, "set_active_effect", json!({"effect":music}))
+        .await
+        .unwrap();
+    assert_eq!(
+        rpc(&pipe, 120, "load_config", json!({})).await.unwrap()["active_effect"],
+        music
+    );
+    assert_eq!(
+        rpc(&pipe, 123, "get_preview", json!({})).await.unwrap()["bands"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
     );
     let rainbow = json!({"kind":"rainbow_cycle","speed":1.0});
     rpc(&pipe, 121, "set_active_effect", json!({"effect": rainbow}))

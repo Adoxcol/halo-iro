@@ -1,0 +1,23 @@
+.room {display:grid;gap:20px;max-width:1150px;margin:auto;color:var(--ink);font-size:14px}
+.room-columns {display:grid;grid-template-columns:minmax(268px, 33%) minmax(0,1fr);gap:18px;align-items:start}
+.room-panel {padding:22px;border:1px solid var(--line);border-radius:22px;box-shadow:0 15px 40px #44387208;min-width:0}
+.room-col {display:flex;flex-direction:column;gap:16px}
+.room-row,.room label,.room-pill,.hi-node.room-marker {display:flex;align-items:center;gap:10px}
+.room-row {flex-wrap:wrap}
+.room h3 {font-weight:600;font-size:15px;overflow-wrap:anywhere}
+.room small {font-size:12px;color:var(--muted)}
+.room-pill {background:var(--tint);font-size:11px;border-radius:18px;padding:4px 9px;gap:5px;max-width:145px;white-space:normal}
+.room-pill[data-online=true]:before,.room-dot {content:'';display:inline-block;flex:none;width:8px;height:8px;background:#3cb596;border-radius:50%}
+.room input[type=text],.room select,.room input[type=time] {padding:7px 10px;border:1px solid var(--line);background:var(--field);border-radius:10px}
+.room input {accent-color:var(--accent)}
+.room input[type=range] {flex:1;min-width:75px}
+.room input[type=color] {height:32px;width:40px;cursor:pointer;background:transparent}
+.room hr {border-color:var(--line)}
+.room-wheel {width:130px;aspect-ratio:1;border-radius:50%;touch-action:none;cursor:crosshair;background:radial-gradient(closest-side,white,transparent),conic-gradient(red,yellow,lime,cyan,blue,magenta,red);box-shadow:0 0 0 5px var(--tint);margin:6px 14px 6px 6px}
+.room-chip {width:25px;height:25px;border-radius:50%;border:1px solid var(--line)}
+.room-chip:hover {box-shadow:0 0 0 3px var(--tint)}
+.room-results {display:grid;gap:12px;max-height:285px;overflow:auto}
+.room-empty {display:grid;justify-items:center;gap:15px;text-align:center;max-width:350px;margin:70px auto;color:var(--muted)}
+.room-marker {z-index:1}
+.room summary {cursor:pointer}
+@media(max-width:840px){.room-columns{grid-template-columns:minmax(0,1fr)}.room-panel{padding:15px}.hi-header nav{flex-wrap:wrap}}

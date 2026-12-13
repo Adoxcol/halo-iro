@@ -25,3 +25,22 @@ export function strokeHits(points:Point[],a:Point,b:Point,radius:number):number[
   });
   return nearest>=0?[nearest]:result;
 }
+
+export function boxHits(points:Point[],a:Point,b:Point){
+  return points.flatMap(({x,y},i)=>x>=Math.min(a.x,b.x)&&x<=Math.max(a.x,b.x)&&y>=Math.min(a.y,b.y)&&y<=Math.max(a.y,b.y)?[i]:[]);
+}
+export function mirrorIndices(points:Point[],indices:number[],center:Point,vertical=false){
+  const result=new Set(indices);
+  for(const i of indices){
+    const x=vertical?points[i].x:2*center.x-points[i].x;
+    const y=vertical?2*center.y-points[i].y:points[i].y;
+    let best=Infinity;
+    let nearest=i;
+    points.forEach((p,j)=>{
+      const dist=(x-p.x)**2+(y-p.y)**2;
+      if(dist<best){nearest=j;best=dist}
+    });
+    result.add(nearest);
+  }
+  return [...result];
+}

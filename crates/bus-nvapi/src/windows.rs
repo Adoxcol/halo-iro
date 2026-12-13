@@ -152,7 +152,7 @@ impl Session {
             .handles
             .get(index)
             .ok_or(NvApiError::Invalid("GPU index"))?;
-        if addr > 127 || reg.len() > 16 || data.is_empty() || data.len() > 64 {
+        if addr > 127 || reg.len() > 16 || data.is_empty() || data.len() > 128 {
             return Err(NvApiError::Invalid("invalid I2C transfer size"));
         }
         let mut reg_buf = [0u8; 16];
@@ -205,10 +205,10 @@ impl GpuI2cTransport for Session {
         self.transfer(self.read, i, a, r, out)
     }
     fn i2c_write(&mut self, i: usize, a: u8, r: &[u8], v: &[u8]) -> Result<(), NvApiError> {
-        if v.is_empty() || v.len() > 64 {
+        if v.is_empty() || v.len() > 128 {
             return Err(NvApiError::Invalid("invalid I2C write length"));
         }
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 128];
         buf[..v.len()].copy_from_slice(v);
         self.transfer(self.write, i, a, r, &mut buf[..v.len()])
     }

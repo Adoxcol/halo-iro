@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[cfg(windows)]
+pub mod playback;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::Session;

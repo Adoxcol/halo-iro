@@ -13,7 +13,7 @@ export const categories: Record<DeviceCategory, [string, typeof Keyboard, Device
   headset:['Headset',Headphones,'custom_zone'], desk_mat:['Desk Mat',Square,'custom_zone'], other:['Other',Box,'custom_zone'],
 };
 export const effectLabels: Partial<Record<EffectKind,string>> = {
-  custom_leds:'Custom LEDs',rainbow_cycle:'Generic RGB',pastel_diffusion:'Pastel Diffusion',spectrum_wave:'Spectrum Wave',breathing_halo:'Breathing Halo',
+  custom_leds:'Custom LEDs',rainbow_cycle:'RGB',music:'Music',pastel_diffusion:'Pastel Diffusion',spectrum_wave:'Spectrum Wave',breathing_halo:'Breathing Halo',
   solid_color:'Solid Color',aurora_drift:'Aurora Drift',warm_candle:'Warm Candle',ambient_screen:'Ambient Screen',
 };
 
@@ -74,7 +74,18 @@ export function Fields({p,d,setup=false,identifying=false}:{p:Props;d:Channel;se
     const nickname=name.trim()||null;
     if(nickname!==(d.nickname??null)) p.save({...d,nickname});
   }
+  const syncOptions=(<fieldset className="space-y-1">
+      <legend className="mb-1 font-medium" title={recommended?'This device may save colors to its onboard profile. Static Only prevents repeated animation writes.':undefined}>Sync Mode</legend>
+      {(recommended?['static_only','full_dynamic'] as const:['full_dynamic','static_only'] as const).map(m=>
+        <button className="hi-option" key={m} aria-pressed={mode===m} onClick={()=>p.mode(d,m)}>
+          <span>{m==='static_only' ? (recommended && setup?'Static Only (Recommended — Anti-Flicker & Flash-Safe)':'Static Only — Anti-Flicker') : (recommended?'Full Animation (Experimental)':'Full Animation')}</span>
+          {mode===m&&<Check size={14} className="shrink-0"/>}
+        </button>)}
+      {!setup&&d.device_id.startsWith('qmk-via-')&&<p className="hi-note">If LEDs stay dark, press your keyboard's backlight toggle key once.</p>}
+      <p className="hi-note">{recommended?'This WebHID device may store colors in an onboard profile. Static Only reduces repeated writes and flicker while following scene color, brightness and lock state.':'Enable Static Only for WebHID peripherals or any device that flickers.'}</p>
+    </fieldset>);
   return <div className="hi-fields">
+    {!setup&&<h4>Device info</h4>}
     <label>Nickname<input type="text" maxLength={60} placeholder={d.auto_nickname} value={name}
       onChange={e=>setName(e.target.value)} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur()}} onBlur={rename}/></label>
     <label>Category<select value={d.category??'other'} onChange={e=>{
@@ -86,15 +97,7 @@ export function Fields({p,d,setup=false,identifying=false}:{p:Props;d:Channel;se
       <button className="hi-action" onClick={()=>p.identify(d)}><ScanLine size={14}/>{setup?'Spotlight':identifying?'Stop identifying':'Identify (Pulse)'}</button>
       <button className="hi-action" onClick={()=>p.hide(d)}><EyeOff size={14}/>{setup?'Hide / Not Connected':'Hide Device'}</button>
     </div>
-    <fieldset className="space-y-1">
-      <legend className="mb-1 font-medium" title={recommended?'This device may save colors to its onboard profile. Static Only prevents repeated animation writes.':undefined}>Sync Mode</legend>
-      {(recommended?['static_only','full_dynamic'] as const:['full_dynamic','static_only'] as const).map(m=>
-        <button className="hi-option" key={m} aria-pressed={mode===m} onClick={()=>p.mode(d,m)}>
-          <span>{m==='static_only' ? (recommended && setup?'Static Only (Recommended — Anti-Flicker & Flash-Safe)':'Static Only — Anti-Flicker') : (recommended?'Full Animation (Experimental)':'Full Animation')}</span>
-          {mode===m&&<Check size={14} className="shrink-0"/>}
-        </button>)}
-      <p className="hi-note">{recommended?'This WebHID device may store colors in an onboard profile. Static Only reduces repeated writes and flicker while following scene color, brightness and lock state.':'Enable Static Only for WebHID peripherals or any device that flickers.'}</p>
-    </fieldset>
+    {setup&&syncOptions}
     {d.resizable ? <>
       <div className="flex gap-2 items-center">
         <div className="flex-1 min-w-0">
@@ -114,21 +117,23 @@ export function Fields({p,d,setup=false,identifying=false}:{p:Props;d:Channel;se
       <p className="hi-note">Drag until the last LED is red. Count one fan on a mirrored hub.</p>
       <Slider title="Mirrored copies" value={d.mirrored_copies} min={1} max={32} commit={mirrored_copies=>p.save({...d,mirrored_copies})}/>
     </> : <div className="hi-note">{d.led_count} LEDs · {d.mirrored_copies}× output</div>}
+    {!setup&&<><h4>Sync &amp; effect</h4>{syncOptions}</>}
     {!setup && <>
-      <div className="hi-rule"/>
-      <Slider title="Scale" min={0.3} max={3} step={0.05} value={d.scale??1} format={n=>n.toFixed(2)+'×'} commit={scale=>p.save({...d,scale})}/>
-      <Slider title="Rotation" min={-180} max={180} value={d.rotation_deg??0} format={n=>n+'°'} commit={rotation_deg=>p.save({...d,rotation_deg})}/>
-      <div className="hi-rule"/>
       <Slider title="Device brightness" min={0} max={1} step={0.01} value={ov?.brightness_override??1} format={n=>Math.round(n*100)+'%'} commit={n=>p.override(d,{brightness_override:n})}/>
       <label>Device effect<select aria-label="Device effect" value={ov?.effect_override?.kind==='static_color'?'solid_color':ov?.effect_override?.kind??''}
         onChange={e=>p.override(d,{effect_override:e.target.value?effects[e.target.value as EffectKind]:null,color_override:null})}>
         <option value="">Follow scene</option>
         {Object.entries(effectLabels).map(([id,text])=><option key={id} value={id}>{text}</option>)}
       </select></label>
+      <h4>Per-LED &amp; color</h4>
       {ov?.effect_override?.kind==='custom_leds'&&!ov.color_override?
         <p className="hi-note">Paint individual lights in Device Studio. Choose Follow scene to remove the painting.</p>:
         <DeviceColor key={JSON.stringify(ov?.color_override)} p={p} d={d}/>}
       <button className="hi-action" onClick={()=>p.override(d,{effect_override:null,color_override:null,brightness_override:null})}>Use scene settings</button>
+      <details className="placement"><summary>Canvas scale &amp; rotation</summary>
+      <Slider title="Scale" min={0.3} max={3} step={0.05} value={d.scale??1} format={n=>n.toFixed(2)+'×'} commit={scale=>p.save({...d,scale})}/>
+      <Slider title="Rotation" min={-180} max={180} value={d.rotation_deg??0} format={n=>n+'°'} commit={rotation_deg=>p.save({...d,rotation_deg})}/>
+      </details>
       <button type="button" disabled={p.busy} className="hi-action" onClick={()=>p.resetDefaults(d)}>Reset device to defaults</button>
     </>}
   </div>
@@ -161,7 +166,7 @@ export function Inspector(p:Props){
         {p.devices.map(c=><option key={keyOf(c)} value={keyOf(c)}>{label(c)}</option>)}
       </select></div>
       <Fields key={keyOf(d)} d={d} p={p}/>
-    </>:<p className="hi-note my-3">Select a card on the canvas or restore a hidden device in Settings.</p>}
+    </>:<p className="hi-note my-3">Select a device on the canvas or restore a hidden device in Settings.</p>}
   </aside>
 }
 

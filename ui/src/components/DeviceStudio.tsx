@@ -57,12 +57,6 @@ export function CardMenu({p,d,close,x,y,open,reset}:Actions&{x:number;y:number;o
   </div>
 }
 
-function connection(d:Channel){
-  const bus:Record<string,string>={UsbHid:'USB',NvapiI2c:'NVIDIA graphics',SmbusPawnIo:'RGB memory',WindowsLampArray:'Windows Dynamic Lighting',Virtual:'Preview'};
-  const header=d.hardware_label.replace(/^ARGB_V2_(\d+)$/i,'Addressable RGB header $1');
-  return [header,bus[d.bus]??d.bus].filter(Boolean).join(' · ');
-}
-
 export function DeviceStudio({p,d,close,rename,children,error}:Actions&{rename:boolean;children:React.ReactNode;error:string}){
   const dialog=useRef<HTMLDialogElement>(null);
   const [pulse,setPulse]=useState(false);
@@ -101,12 +95,11 @@ export function DeviceStudio({p,d,close,rename,children,error}:Actions&{rename:b
       </header>
       <div className="hi-studio-grid">
         <section>
-          <div className="flex items-center gap-2 text-sm"><DeviceIcon device={d}/>{categories[d.category??'other'][0]} · {d.led_count} LEDs
+          <div className="flex items-center gap-2 text-sm"><DeviceIcon device={d}/>{categories[d.category??'other'][0]} · {d.led_count===1?'Single zone':d.led_count+' LEDs'}
             <span className="hi-badge ml-auto">{calibrating?'Calibration':pulse?'Identifying':(d.sync_mode??d.default_sync_mode)==='static_only'?'Static Only':'Live preview'}</span></div>
           <div className="hi-paint" onPointerDownCapture={()=>{if(pulse||calibrating)identify()}}>
             {children}
           </div>
-          <p className="hi-note">{connection(d)}</p>
           {error&&<p role="alert" className="text-rose-600 text-sm">{error}</p>}
         </section>
         <aside><Fields p={{...p,identify,calibrate,spotlight:()=>{clearTimeout(timeout.current);setPulse(false);setCalibrating(false);p.spotlight()},resetDefaults:()=>{dismiss();p.resetDefaults(d)},hide:()=>{dismiss();p.hide(d)}}} d={d} identifying={pulse||calibrating}/></aside>

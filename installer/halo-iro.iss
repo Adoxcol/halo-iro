@@ -3,8 +3,8 @@
 
 [Setup]
 AppName=halo-iro
-AppVersion=0.1.0
-AppVerName=halo-iro Version 0.1
+AppVersion=0.5.0
+AppVerName=halo-iro Version 0.5 (Beta)
 AppPublisher=dskun
 AppPublisherURL=https://dskun.dev
 AppSupportURL=https://dskun.dev
@@ -13,16 +13,16 @@ DefaultDirName={autopf}\halo-iro
 DefaultGroupName=halo-iro
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-OutputBaseFilename=halo-iro-setup-0.1.0-x64
+OutputBaseFilename=halo-iro-setup-0.5.0-x64
 Compression=lzma2
 SolidCompression=yes
 SetupIconFile=..\ui\src-tauri\icons\icon.ico
 UninstallDisplayIcon={app}\halo-iro.exe
 ArchitecturesInstallIn64BitMode=x64compatible
 VersionInfoCompany=dskun
-VersionInfoDescription=halo-iro Version 0.1 Windows RGB Controller Installer
+VersionInfoDescription=halo-iro Version 0.5 (Beta) Windows RGB Controller Installer
 VersionInfoProductName=halo-iro
-VersionInfoVersion=0.1.0
+VersionInfoVersion=0.5.0
 VersionInfoCopyright=Copyright (C) 2026 dskun (GPL-3.0-or-later)
 
 [Tasks]

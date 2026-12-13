@@ -7,5 +7,7 @@ pub mod ambient;
 pub mod commands;
 pub mod idle;
 pub mod power;
+#[cfg(windows)]
+mod room;
 pub mod scheduler;
 pub mod server;

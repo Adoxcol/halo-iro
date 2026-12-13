@@ -30,6 +30,47 @@ fn arg<T: DeserializeOwned>(p: &Value, key: &str) -> Result<T, String> {
 }
 pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
     Ok(match method {
+        "set_room" | "remove_ble_light" | "set_ble_hidden" => {
+            let cfg = if method == "set_room" {
+                let room: halo_core_types::room::Room = arg(p, "room")?;
+                room.validate()?;
+                change_config(|c| {
+                    c.room = room;
+                    Ok(())
+                })?
+            } else {
+                let address: String = arg(p, "address")?;
+                let hidden = if method == "set_ble_hidden" {
+                    Some(arg::<bool>(p, "hidden")?)
+                } else {
+                    None
+                };
+                change_config(|c| {
+                    let found = match hidden {
+                        Some(value) => c.room.set_hidden(&address, value),
+                        None => c.room.remove_light(&address),
+                    };
+                    if !found {
+                        return Err(io::Error::other("Unknown Bluetooth light"));
+                    }
+                    Ok(())
+                })?
+            };
+            with_rig(r, |s| {
+                s.config.room = cfg.room.clone();
+                Ok(())
+            })?;
+            json!(cfg)
+        }
+        "set_experimental_devices" => {
+            let enabled: bool = arg(p, "enabled")?;
+            let cfg = change_config(|cfg| {
+                cfg.experimental_devices = enabled;
+                Ok(())
+            })?;
+            rediscover(r, cfg.clone())?;
+            json!(cfg)
+        }
         "load_config" => json!(load_config()?),
         "ram_diagnostics" => with_rig(r, |s| Ok(json!(s.ram_diagnostics)))?,
         "gpu_diagnostics" => with_rig(r, |s| Ok(json!(s.gpu_diagnostics)))?,
@@ -126,7 +167,9 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
         }
         "get_preview" => with_rig(r, |s| {
             let (t, scale, colors) = s.preview();
-            Ok(json!({"t":t,"rate":s.config.speed,"scale":scale,"colors":colors}))
+            Ok(
+                json!({"t":t,"rate":s.config.speed,"scale":scale,"colors":colors,"bands":s.audio,"grid":s.preview_field()}),
+            )
         })?,
         "get_static_colors" => with_rig(r, |s| Ok(json!(s.static_colors())))?,
         "get_conflicts" => json!(get_conflicts()),
@@ -175,6 +218,27 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
             arg(p, "primary")?,
             arg(p, "secondary")?,
         )?),
+        "apply_quick_preset" => {
+            let profile: SceneProfile = arg(p, "profile")?;
+            if matches!(profile.effect, EffectSpec::CustomLeds { .. }) {
+                return Err("Paint belongs to a device".into());
+            }
+            let cfg = change_config(|c| {
+                c.active_effect = profile.effect;
+                c.primary_color = profile.primary_color;
+                c.secondary_color = profile.secondary_color;
+                c.brightness = profile.brightness;
+                c.speed = profile.speed;
+                c.active_profile = None;
+                c.clamp_globals();
+                Ok(())
+            })?;
+            with_rig(r, |s| {
+                s.apply(cfg.clone());
+                Ok(())
+            })?;
+            json!(cfg)
+        }
         "save_profile" => json!(save_profile(r, arg(p, "profile")?)?),
         "apply_profile" => json!(apply_profile(r, arg(p, "name")?)?),
         "delete_profile" => json!(delete_profile(r, arg(p, "name")?)?),
@@ -537,7 +601,19 @@ fn export_diagnostics(r: &Rig) -> Result<Value, String> {
 }
 
 fn get_hid_devices() -> Result<Vec<DiscoveredHidInterface>, String> {
-    enumerate_hid_devices().map_err(|e| e.to_string())
+    let mut list = enumerate_hid_devices().map_err(|e| e.to_string())?;
+    for h in &mut list {
+        if let Some(name) = halo_devices::registry::hid(
+            h.vendor_id,
+            h.product_id,
+            h.interface_number,
+            h.usage_page,
+            h.usage,
+        ) {
+            h.known_lighting_family = Some(name.into());
+        }
+    }
+    Ok(list)
 }
 
 fn get_conflicts() -> Vec<DetectedConflict> {

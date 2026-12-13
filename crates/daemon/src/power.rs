@@ -38,6 +38,7 @@ pub fn on_resume(rig: Arc<Rig>) {
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let config = crate::commands::load_config().unwrap_or_default();
         let _ = crate::commands::rediscover(&rig, config);
+        crate::room::resumed();
     });
 }
 

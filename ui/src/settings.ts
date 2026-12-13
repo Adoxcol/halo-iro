@@ -7,6 +7,7 @@ export type StoredMapping = Omit<ChannelMapping, 'hardware_label' | 'bus' | 'req
 
 export type Color = { r: number; g: number; b: number };
 export type Effect =
+  | {kind:'music'; sensitivity:number; mode:'spectrum'|'bass_pulse';color_style:'rainbow'|'primary_secondary'}
   | { kind: 'custom_leds'; per_led_colors: Color[] }
   | { kind: 'rainbow_cycle'; speed:number }
   | { kind: 'pastel_diffusion'; speed: number; brightness: number }
@@ -19,6 +20,7 @@ export type Effect =
   | { kind: 'ambient_screen'; speed: number; brightness: number };
 
 export const effects: Record<EffectKind, Effect> = {
+  music:{kind:'music',sensitivity:1,mode:'spectrum',color_style:'rainbow'},
   custom_leds: {kind:'custom_leds',per_led_colors:[]},
   pastel_diffusion: { kind: 'pastel_diffusion', speed: 0.45, brightness: 0.9 },
   rainbow_cycle: {kind:'rainbow_cycle',speed:1},
@@ -41,6 +43,8 @@ export interface SceneProfile {
 }
 
 export interface HaloConfig {
+  experimental_devices:boolean;
+  room:import('./room').RoomConfig;
   onboarding_completed: boolean;
   prompt_admin_on_launch: boolean;
   keep_hardware_animating_on_quit: boolean;

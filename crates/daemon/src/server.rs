@@ -50,6 +50,10 @@ pub async fn run_with(
     // Monitor Ambient Sync: DXGI Desktop Duplication capture worker feeding
     // `EffectSpec::AmbientScreen`. Runs only while that effect is selected.
     crate::ambient::start(rig.clone(), stopping.clone());
+    let room = crate::room::Worker::start(
+        rig.clone(),
+        pipe_name == PIPE && std::env::var_os("HALO_IRO_FORCE_VIRTUAL_RIG").is_none(),
+    )?;
     let sched_rig = rig.clone();
     let sched_stop = stopping.clone();
     std::thread::spawn(move || {
@@ -134,7 +138,19 @@ pub async fn run_with(
                 id = req.id;
                 handoff = req.method == "quit";
                 quit = handoff || req.method == "reload_daemon";
-                match commands::dispatch(&rig, &req.method, &req.params) {
+                let response = match req.method.as_str() {
+                    "room_connect" | "room_scan" | "room_status" | "room_test"
+                    | "room_end_test" => room.handle(&req.method, &req.params),
+                    "remove_ble_light" => {
+                        let result = commands::dispatch(&rig, &req.method, &req.params);
+                        if result.is_ok() {
+                            room.removed(req.params["address"].as_str().unwrap_or_default());
+                        }
+                        result
+                    }
+                    _ => commands::dispatch(&rig, &req.method, &req.params),
+                };
+                match response {
                     Ok(v) => Reply::Result(v),
                     Err(message) => Reply::Error {
                         code: -32000,
@@ -169,6 +185,7 @@ pub async fn run_with(
     }
     drop(stop);
     let _ = render.join();
+    room.shutdown(handoff);
     if handoff {
         // Detach first. No IPC, idle or power handler can race the final transfers.
         let retired = rig

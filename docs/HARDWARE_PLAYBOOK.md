@@ -1,4 +1,4 @@
-# Hardware protocols · Version 0.1
+# Hardware protocols · Version 0.5
 
 ## USB keyboards and mice
 

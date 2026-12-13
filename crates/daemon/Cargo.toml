@@ -8,6 +8,7 @@ license.workspace = true
 halo-core-types = { path = "../core-types" }
 halo-effect-engine = { path = "../effect-engine" }
 
+halo-bus-ble = {path="../bus-ble"}
 halo-devices = { path = "../devices" }
 halo-conflict-guard = { path = "../conflict-guard" }
 halo-bus-hid = {path="../bus-hid"}

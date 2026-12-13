@@ -1,6 +1,6 @@
 [package]
 name = "halo-iro"
-version = "0.1.0"
+version = "0.5.0"
 description = "Lightweight Windows RGB lighting controller"
 authors = ["dskun"]
 homepage = "https://dskun.dev"

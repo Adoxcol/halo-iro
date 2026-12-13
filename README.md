@@ -1,46 +1,48 @@
-# halo-iro v0.1 (Beta)
+# halo-iro v0.5 (Beta)
 
-I built halo-iro because changing the color of a keyboard and a few fans shouldn't take three different apps. It's a free, open-source RGB controller for Windows. Arrange your devices on a canvas, pick a scene and close the window. A small Rust program keeps the lights running, and you can switch profiles from the tray.
-
-Vendor suites often install services for features I don't use. I found SignalRGB heavy for my setup, and some of the controls I wanted were behind a subscription. OpenRGB supports a lot of hardware, but I found the interface dated and wanted to avoid the WinRing0 driver used by older Windows builds.
+halo-iro is a free, open-source lighting controller for Windows. Arrange a keyboard, fans, memory and room lights in one scene, or give each device its own colors. Close the window and the background app keeps the lights running.
 
 ## Getting started
 
-Keep `halo-iro.exe` and `halo-iro-daemon.exe` in the same folder and run **halo-iro.exe**. If you have the installer, you can use it instead. This beta is unsigned, so Windows SmartScreen may show a warning.
+Download the [Windows x64 beta](https://github.com/fahim-dskun/halo-iro/releases/tag/v0.5.0). For the portable version, extract the entire ZIP and run **halo-iro.exe**. Keep **halo-iro-daemon.exe** beside it. This beta is unsigned, so Windows may show a SmartScreen warning.
 
-1. **Choose whether to enable RAM lighting.** You can decline the administrator prompt and skip PawnIO. Supported USB devices, Windows Dynamic Lighting devices and NVIDIA graphics cards still work in standard mode.
-2. **Find each device.** Select a channel in the setup wizard. Its lights turn cyan while the others dim. Give it a name, choose a category or hide an unused header. You can bring it back under **Settings → Hidden Devices**.
-3. **Check the LED count.** Auto uses the count reported by the controller. On a passive header, it starts with 12 LEDs for a fan, 16 for a cooler or 30 for a strip. Move the slider until the last LED turns red. If a hub mirrors the same signal to several fans, count one fan and set the number of mirrored copies separately. Manual counts stay in place when you change categories. Select **Auto** to use the suggested count again.
+1. Open **Guided Device Setup** in **Settings**. Select a channel to light it cyan, then name it and choose a device shape. Hide any unused headers.
+2. For an addressable strip, adjust **LED count** until the last LED is red. For a mirrored fan hub, count one fan. **Auto** restores the recommended count.
+3. Pick a preset on **Home**. Collapse sections you rarely use, pin favorites and save your current colors and effect as a profile.
 
-## Everyday controls
+RAM lighting is optional. It uses [PawnIO](https://github.com/namazso/PawnIO) on supported systems. You can skip it during setup and enable it later under **Settings**. Smart Conflict Guard is there too. It flags other apps that may be controlling the same lights.
 
-Drag devices on the 2D canvas to line them up with your desk. Try **Spectrum Wave** to see a wave travel across them, or **Ambient Screen** to follow colors on your monitor. Double-click a device to open **Device Studio** and adjust its color, effect, brightness or position. Right-click for quick actions.
+## What's new in 0.5
 
-In **Device Studio**, pick a brush color and click or drag over the large preview to paint. The first stroke captures the other LEDs and switches this output to **Custom LEDs**. Use the eyedropper to sample a color, fill every LED or blend two colors in LED order. **Clear** paints black. **Undo** reverses one stroke or fill. Select **Follow scene** to remove the painting. A mirrored hub repeats the same pattern on each copy. Single-zone hardware exposes one color.
+**2D Canvas** shows a live backdrop behind glowing device shapes. Drag, resize or rotate each device to match your desk. Use the grid to line things up, fit the whole scene in view or turn down the backdrop for a quieter preview.
 
-**Auto** toggles the LED count between the current value and the recommendation. Dragging the slider selects manual mode. Click **Auto** again to restore the recommended count.
+**Device Studio** opens when you double-click a device. Pick a brush color or enter a hex value, then paint individual LEDs. Drag a box to fill an area, mirror a stroke, sample a color or blend two colors along a strip. Undo and redo work across strokes and fills. Choose **Follow scene** to leave a painting behind and rejoin the current effect. The preview stays centered when you resize the window or switch display scales.
 
-Closing the window leaves the daemon running. Choosing **Quit** from the tray lets compatible controllers continue Rainbow Cycle, Spectrum Wave or Breathing Halo using their own effects. Timing and color can vary with firmware. Turn off **Keep hardware animating on quit** in Settings to skip this step. Static colors and paintings stay in place where the controller supports it.
+**Music** responds to Windows playback. Choose Spectrum or Bass Pulse, adjust sensitivity and use a rainbow or two custom colors. Silence fades to a gentle pulse. **RGB** scrolls a full rainbow across the LEDs on each animated device. **Ambient Screen** follows the colors on your monitor.
 
-For peripherals that flicker or save color changes to onboard memory, leave **Static Only (Anti-Flicker)** enabled. You can change the sync mode for each device.
+**Bluetooth** lets you scan for room strips, name them and control several as a group. Sync a group with the PC or give it its own colors and schedule. **Hide** moves a strip to Hidden Devices in Settings. **Remove** disconnects it and forgets its settings and group memberships. It can appear in a later scan. If a strip is busy, close its phone app before connecting.
 
-- Save scenes as profiles. Press **Ctrl+Alt+P** to cycle through them or **Ctrl+Alt+L** to switch the lights on or off.
-- The daemon supports scheduled profile changes, idle dimming and turning lights off on Windows lock or sleep. Lighting resumes when you unlock or wake the PC.
-- **Reset device to defaults** clears that device's name, category, calibration, sync settings, layout and overrides. **Settings → Reset all settings** clears saved profiles and schedules too, restores hidden devices and turns off RAM access. Check the box in the confirmation dialog to run setup again.
+## Hardware
 
-## Hardware support
+- The generic **QMK/VIA** driver works across keyboard models that expose Raw HID and VIA lighting controls. These boards start in **Static Only** with one color for the keyboard. If the keys stay dark, press the backlight toggle once.
+- The hardware catalog uses [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB) as a reference for device IDs and protocols. Support covers selected motherboard headers, graphics cards, DDR4 and DDR5 lighting, USB peripherals and Windows Dynamic Lighting devices. A matching ID alone doesn't guarantee that a controller can be driven. You can disable experimental devices in Settings.
+- Bluetooth support includes compatible Lotus Lantern, DuoCo and HappyLighting strips. Use **Blink / Test Protocol** for an unfamiliar strip, then calibrate its color order if red, green and blue appear swapped.
 
-Windows 11 Dynamic Lighting covers compatible keyboards, mice, headsets and other LampArray devices. There are also drivers for selected USB peripherals, motherboard RGB and ARGB headers, and NVIDIA graphics cards. Optional DDR4 and DDR5 lighting uses [PawnIO](https://github.com/namazso/PawnIO) with supported memory controllers.
+Single-zone devices show one color. A mirrored hub repeats one pattern on every connected fan. Leave **Static Only** on for peripherals that flicker or save changes to onboard memory.
 
-Support varies by controller revision. Some devices appear in diagnostics only. See the [hardware notes](docs/HARDWARE_PLAYBOOK.md) for the checks each driver performs and the [architecture overview](docs/ARCHITECTURE.md) for how the app and daemon work together.
+## Tray and shortcuts
 
-## Bugs and device requests
+Press **Ctrl+Alt+L** to toggle lighting or **Ctrl+Alt+P** to cycle profiles. You can schedule profile changes, dim idle lights and turn them off when Windows locks or sleeps.
 
-If a device is missing or a color looks wrong, let me know through [dskun.dev](https://dskun.dev) or [GitHub](https://github.com/fahim-dskun). Include the model, what you tried and what happened. **About → Copy Diagnostics** copies a short report to the clipboard. Review it before sharing. The app doesn't send it for you.
+Choosing **Quit** from the tray hands supported animations to the controller. The onboard effect may look a little different. You can switch off **Keep hardware animating on quit** in Settings.
+
+## Help and feedback
+
+Visit [dskun.dev](https://dskun.dev) or [GitHub](https://github.com/fahim-dskun). For a missing device or incorrect color, include the model and what happened. **Copy Diagnostics** in About puts a report on your clipboard for you to review before sharing.
 
 ## Build on Windows
 
-Install stable Rust with the MSVC toolchain, Visual Studio Build Tools with Desktop development with C++ and the Windows SDK, Node.js 22 with npm, and the WebView2 runtime. From the project root in PowerShell, run
+Install stable Rust with the MSVC toolchain, Visual Studio Build Tools with Desktop development with C++ and the Windows SDK, Node.js 22.13 or newer with npm, and the WebView2 runtime. From the project root in PowerShell, run
 
 ```powershell
 cargo fmt --all
@@ -50,6 +52,7 @@ cargo clippy --workspace --all-targets
 cargo build --release -p halo-iro-daemon
 Set-Location ui
 npm ci
+npm test
 npm run build
 Set-Location src-tauri
 cargo check
@@ -63,4 +66,4 @@ For a portable build, use `npm run tauri build -- --no-bundle` in `ui`. Keep the
 
 ## License
 
-I built halo-iro with AI assistance. The project uses the [GNU General Public License v3.0 or later](LICENSE). The vendored Tauri single-instance plugin retains its MIT license.
+The project uses the [GNU General Public License v3.0 or later](LICENSE). The vendored Tauri single-instance plugin retains its MIT license.

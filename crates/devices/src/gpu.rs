@@ -1,8 +1,7 @@
 //! PCI Subsystem Vendor dispatched NVAPI I2C GPU lighting drivers.
 //!
-//! Safety guardrail: never issue blind I2C writes to unknown GPUs or unverified
-//! controllers. Every partner protocol verifies PCI Vendor (`0x10DE`) + Subsystem
-//! Vendor and passes a read-only register probe before any write is sent.
+//! Experimental boards use a matched controller layout or a validated vendor signature.
+mod partner;
 
 use halo_bus_nvapi::{DetectedNvidiaGpu, GpuI2cTransport, NvApiError};
 use halo_core_types::{
@@ -155,6 +154,7 @@ fn write_reg<T: GpuI2cTransport>(
 }
 
 enum GpuProtocol {
+    Partner(partner::Board),
     MsiMystic {
         ite9: bool,
         addr: u8,
@@ -227,6 +227,7 @@ fn is_msi_suprim(gpu: &DetectedNvidiaGpu) -> bool {
 fn probe_msi<T: GpuI2cTransport>(
     mut bus: T,
     gpu: &DetectedNvidiaGpu,
+    experimental: bool,
 ) -> Result<GpuDriver<T>, DeviceError> {
     const ADDR: u8 = 0x68;
 
@@ -234,14 +235,14 @@ fn probe_msi<T: GpuI2cTransport>(
     let ite9 = match catalog(gpu, ADDR) {
         Some("msi") => false,
         Some("ite9") => true,
+        None if experimental => pci_device(gpu) >= 0x2600,
         _ => {
             return Err(DeviceError::Io(
                 "MSI revision has no verified register layout".into(),
             ))
         }
     };
-    // The effect register is mutable configuration, not a controller ID.
-    // Require two identical, in-range samples on a catalog-qualified board.
+    // Unknown variants must also expose a plausible mode and non-floating telemetry.
     let mut sample = || -> Result<_, DeviceError> {
         let brightness = read_reg(&mut bus, gpu.index, ADDR, 0x36)?;
         let speed = read_reg(&mut bus, gpu.index, ADDR, 0x38)?;
@@ -260,6 +261,13 @@ fn probe_msi<T: GpuI2cTransport>(
         ));
     }
 
+    if catalog(gpu, ADDR).is_none()
+        && (first == (0, 0) || read_reg(&mut bus, gpu.index, ADDR, 0x22)? > 0x1c)
+    {
+        return Err(DeviceError::Io(
+            "Unrecognized Mystic Light telemetry".into(),
+        ));
+    }
     let (id, model) = if suprim {
         (
             format!("msi-suprim-{}", gpu.index),
@@ -284,6 +292,7 @@ fn probe_msi<T: GpuI2cTransport>(
 fn probe_asus<T: GpuI2cTransport>(
     mut bus: T,
     gpu: &DetectedNvidiaGpu,
+    experimental: bool,
 ) -> Result<GpuDriver<T>, DeviceError> {
     const MAGIC_HI: u8 = 0x20;
     const MAGIC_LO: u8 = 0x21;
@@ -291,7 +300,7 @@ fn probe_asus<T: GpuI2cTransport>(
 
     let mut last_err = None;
     for addr in [0x29u8, 0x2au8] {
-        if catalog(gpu, addr) != Some("aura") {
+        if !experimental && catalog(gpu, addr) != Some("aura") {
             continue;
         }
         match (
@@ -491,26 +500,66 @@ fn probe_zotac<T: GpuI2cTransport>(
 
 impl<T: GpuI2cTransport> GpuDriver<T> {
     /// Probe one NVIDIA GPU strictly by PCI Vendor + Subsystem Vendor, running
-    /// only read-only checks before allowing any writes.
+    /// controller-specific identification before enabling live frames.
     pub fn probe(bus: T, gpu: &DetectedNvidiaGpu) -> Result<Self, DeviceError> {
+        Self::probe_configured(bus, gpu, true)
+    }
+    fn probe_configured(
+        bus: T,
+        gpu: &DetectedNvidiaGpu,
+        experimental: bool,
+    ) -> Result<Self, DeviceError> {
         if pci_vendor(gpu) != NVIDIA_VENDOR_ID {
             return Err(DeviceError::Io("Non-NVIDIA PCI vendor".into()));
         }
         let partner = GpuPartner::from_subsystem_vendor(pci_subsystem_vendor(gpu));
+        if experimental
+            && (partner == GpuPartner::Asus
+                && catalog(gpu, 0x67) == Some("DetectENESMBusGPUControllers")
+                || partner == GpuPartner::Evga
+                    && (catalog(gpu, 0x00) == Some("DetectEVGAGP102GPUControllers")
+                        || matches!(
+                            catalog(gpu, 0x49),
+                            Some(
+                                "DetectEVGAPascalGPUControllers" | "DetectEVGATuringGPUControllers"
+                            )
+                        ))
+                || partner == GpuPartner::Zotac
+                    && catalog(gpu, 0x49) == Some("DetectZotacTuringGPUControllers")
+                || matches!(partner, GpuPartner::Gigabyte | GpuPartner::Colorful)
+                || partner == GpuPartner::Pny && catalog(gpu, 0x60).is_some()
+                || partner == GpuPartner::Zotac && catalog(gpu, 0x4b).is_some())
+        {
+            return partner::probe(bus, gpu, partner);
+        }
+        let partner = if (catalog(gpu, 8) == Some("palit1") || catalog(gpu, 0x49) == Some("palit2"))
+            && matches!(partner, GpuPartner::Unknown(_))
+        {
+            GpuPartner::Palit
+        } else {
+            partner
+        };
         let address = match partner {
             GpuPartner::Evga => Some(0x2d),
             GpuPartner::Zotac => Some(0x49),
             _ => None,
         };
-        if address.is_some_and(|a| catalog(gpu, a).is_none()) {
+        if address.is_some_and(|a| {
+            catalog(gpu, a)
+                != Some(if partner == GpuPartner::Zotac {
+                    "zotac"
+                } else {
+                    "evga"
+                })
+        }) {
             return Err(DeviceError::Io(format!(
                 "{} unknown PCI revision, no I2C access",
                 partner.name()
             )));
         }
         match partner {
-            GpuPartner::Msi => probe_msi(bus, gpu),
-            GpuPartner::Asus => probe_asus(bus, gpu),
+            GpuPartner::Msi => probe_msi(bus, gpu,experimental),
+            GpuPartner::Asus => probe_asus(bus, gpu,experimental),
             GpuPartner::Evga => probe_evga(bus, gpu),
             GpuPartner::Palit | GpuPartner::Gainward | GpuPartner::Pny => {
                 probe_palit_family(bus, gpu, partner)
@@ -679,6 +728,12 @@ impl<T: GpuI2cTransport> GpuDriver<T> {
             ));
         };
         match &mut self.protocol {
+            GpuProtocol::Partner(board) => board.transmit(
+                &mut self.bus,
+                self.index,
+                *color,
+                self.cadence.sent.is_none(),
+            ),
             GpuProtocol::MsiMystic { addr, ite9 } => {
                 // Ampere uses the original MSI protocol, not the ITE9 idle latch.
                 // Select the volatile static color only. Never save a profile (0x3f).
@@ -783,10 +838,18 @@ pub fn detect_with<T: GpuI2cTransport + Clone + 'static>(
     gpus: &[DetectedNvidiaGpu],
     log: &mut Vec<String>,
 ) -> Vec<Box<dyn RgbDevice>> {
+    detect_policy(bus, gpus, log, true)
+}
+fn detect_policy<T: GpuI2cTransport + Clone + 'static>(
+    bus: &T,
+    gpus: &[DetectedNvidiaGpu],
+    log: &mut Vec<String>,
+    experimental: bool,
+) -> Vec<Box<dyn RgbDevice>> {
     let mut devices: Vec<Box<dyn RgbDevice>> = Vec::new();
     for g in gpus {
         let id = format_pci_id(g);
-        match GpuDriver::probe(bus.clone(), g) {
+        match GpuDriver::probe_configured(bus.clone(), g, experimental) {
             Ok(d) => {
                 let desc = d.descriptor();
                 log.push(format!("{id} qualified: {} {}", desc.vendor, desc.model));
@@ -800,8 +863,11 @@ pub fn detect_with<T: GpuI2cTransport + Clone + 'static>(
     devices
 }
 
-#[cfg(windows)]
 pub fn detect(log: &mut Vec<String>) -> Vec<Box<dyn RgbDevice>> {
+    detect_configured(log, true)
+}
+#[cfg(windows)]
+pub fn detect_configured(log: &mut Vec<String>, experimental: bool) -> Vec<Box<dyn RgbDevice>> {
     use halo_bus_nvapi::Session;
     let session = match Session::open() {
         Ok(s) => s,
@@ -813,11 +879,11 @@ pub fn detect(log: &mut Vec<String>) -> Vec<Box<dyn RgbDevice>> {
     if session.gpus.is_empty() {
         log.push("NVAPI returned no physical GPUs".into());
     }
-    detect_with(&session, &session.gpus, log)
+    detect_policy(&session, &session.gpus, log, experimental)
 }
 
 #[cfg(not(windows))]
-pub fn detect(_: &mut Vec<String>) -> Vec<Box<dyn RgbDevice>> {
+pub fn detect_configured(_: &mut Vec<String>, _: bool) -> Vec<Box<dyn RgbDevice>> {
     vec![]
 }
 
@@ -1273,6 +1339,48 @@ mod tests {
             .contains("0x26"));
     }
 
+    #[test]
+    fn evga_turing_never_commits_the_profile() {
+        let mut bus = MockBus::default();
+        bus.reads.insert((0x49, vec![0x60]), vec![1]);
+        let mut d = GpuDriver::probe(bus, &gpu(0x1e0410de, 0x22813842)).unwrap();
+        d.write_channel(0, &[Color::new(24, 33, 49)]).unwrap();
+        assert!(d
+            .bus
+            .events
+            .iter()
+            .any(|(_, r, w)| r == &[0x6c] && w.as_deref() == Some(&[24][..])));
+        assert!(d
+            .bus
+            .events
+            .iter()
+            .all(|(_, r, _)| r != &[0x1f] && r != &[0x23]));
+    }
+    #[test]
+    fn gigabyte_fallback_requires_a_controller_reply() {
+        let mut bus = MockBus::default();
+        bus.reads.insert((0x75, vec![]), vec![1, 2, 1, 0]);
+        let card = gpu(0x2f0410de, 0xaaaa1458);
+        assert!(GpuDriver::probe_configured(bus.clone(), &card, false).is_err());
+        let d = GpuDriver::probe(bus, &card).unwrap();
+        assert!(d.bus.events.iter().all(|(_, _, w)| w.is_none()));
+    }
+    #[test]
+    fn msi_fallback_checks_mode_and_can_be_disabled() {
+        let mut bus = MockBus::default();
+        for (reg, v) in [(0x36, 80), (0x38, 2), (0x22, 0x13)] {
+            bus.reads.insert((0x68, vec![reg]), vec![v]);
+        }
+        let card = gpu(0x2f0410de, 0xaaaa1462);
+        assert!(GpuDriver::probe_configured(bus.clone(), &card, false).is_err());
+        let mut driver = GpuDriver::probe(bus, &card).unwrap();
+        assert!(matches!(
+            driver.protocol,
+            GpuProtocol::MsiMystic { ite9: true, .. }
+        ));
+        driver.write_channel(0, &[Color::WHITE]).unwrap();
+        assert!(driver.bus.events.iter().all(|(_, reg, _)| reg != &[0x3f]));
+    }
     #[test]
     fn msi_probe_rejects_unstable_or_invalid_telemetry_and_unknown_pci() {
         for (brightness, speed, unstable, subsystem) in [

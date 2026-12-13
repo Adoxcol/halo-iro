@@ -1,4 +1,4 @@
-# halo-iro architecture · Version 0.1
+# halo-iro architecture · Version 0.5
 
 ## Desktop and lighting processes
 

@@ -127,6 +127,28 @@ impl CanvasRenderer {
         globals: &RenderGlobals,
         screen: Option<&ScreenGrid>,
     ) -> Vec<Color> {
+        self.render_live(
+            mapping,
+            effect,
+            identify,
+            elapsed_secs,
+            globals,
+            screen,
+            &[0.; 8],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_live(
+        &self,
+        mapping: &ChannelMapping,
+        effect: &EffectSpec,
+        identify: Option<&IdentifySession>,
+        elapsed_secs: f64,
+        globals: &RenderGlobals,
+        screen: Option<&ScreenGrid>,
+        bands: &[f32; 8],
+    ) -> Vec<Color> {
         let seconds = elapsed_secs * f64::from(globals.speed);
         let elapsed_secs = seconds as f32;
         let static_only = mapping.sync_mode == Some(halo_core_types::DeviceSyncMode::StaticOnly);
@@ -195,7 +217,13 @@ impl CanvasRenderer {
         let positions = mapping.generate_led_positions();
         positions
             .into_iter()
-            .map(|pt| sample_with_screen(pt, effect, elapsed_secs, globals, screen))
+            .enumerate()
+            .map(|(i, mut pt)| {
+                if matches!(effect, EffectSpec::RainbowCycle { .. }) && mapping.led_count > 1 {
+                    pt.x = i as f32 / mapping.led_count as f32;
+                }
+                sample_live(pt, effect, elapsed_secs, globals, screen, bands)
+            })
             .map(|c| c.scale(globals.brightness))
             .collect()
     }
@@ -315,7 +343,51 @@ pub fn sample_with_screen(
     globals: &RenderGlobals,
     screen: Option<&ScreenGrid>,
 ) -> Color {
+    sample_live(pt, effect, t, globals, screen, &[0.; 8])
+}
+
+pub fn sample_live(
+    pt: Point2D,
+    effect: &EffectSpec,
+    t: f32,
+    globals: &RenderGlobals,
+    screen: Option<&ScreenGrid>,
+    bands: &[f32; 8],
+) -> Color {
+    use halo_core_types::{MusicColorStyle, MusicMode};
     match *effect {
+        EffectSpec::Music {
+            sensitivity,
+            mode,
+            color_style,
+        } => {
+            let x = pt.x.clamp(0., 1.);
+            let y = pt.y.clamp(0., 1.);
+            let bass = mode == MusicMode::BassPulse;
+            let energy = if bass {
+                bands[0].max(bands[1])
+            } else {
+                let p = x * 7.;
+                let i = (p as usize).min(6);
+                bands[i] + (bands[i + 1] - bands[i]) * (p - i as f32)
+            };
+            let level = (energy * sensitivity.clamp(0., 3.)).clamp(0., 1.);
+            let idle = 0.19 - 0.09 * (t * std::f32::consts::TAU / 7.).cos();
+            let gain = if bass {
+                level
+            } else {
+                level * (0.32 + 0.68 * ((y + level - 0.78) * 4.).clamp(0., 1.))
+            };
+            let color = match color_style {
+                MusicColorStyle::Rainbow => {
+                    Color::from_hsv((x * 300. + t * 12.).rem_euclid(360.), 1., 1.)
+                }
+                MusicColorStyle::PrimarySecondary => globals
+                    .primary
+                    .lerp(globals.secondary, if bass { level } else { x }),
+            };
+            color.scale(idle + (1. - idle) * gain)
+        }
         EffectSpec::PastelDiffusion { speed, brightness } => {
             let p = phase_radians(t, speed, 25.);
             let field = 0.5
@@ -330,7 +402,7 @@ pub fn sample_with_screen(
                 .scale(brightness)
         }
         EffectSpec::RainbowCycle { speed } => {
-            Color::from_hsv((t * speed * 30.).rem_euclid(360.), 1., 1.)
+            Color::from_hsv((pt.x * 360. + t * speed * 30.).rem_euclid(360.), 1., 1.)
         }
         EffectSpec::StaticColor { color, brightness } => color.scale(brightness),
         EffectSpec::SpectrumWave {
@@ -418,7 +490,7 @@ mod tests {
         assert_ne!(sample(&wave, 0.25, 0.), sample(&wave, 0.25, 5.));
         let cycle = EffectSpec::RainbowCycle { speed: 1. };
         assert_eq!(sample(&cycle, 0., 0.), Color::new(255, 0, 0));
-        assert_eq!(sample(&cycle, 0.6, 4.), Color::new(0, 255, 0));
+        assert_eq!(sample(&cycle, 0., 4.), Color::new(0, 255, 0));
         let breath = EffectSpec::BreathingHalo {
             primary: Color::WHITE,
             secondary: Color::BLACK,
@@ -520,6 +592,61 @@ mod globals_tests {
         }
     }
 
+    #[test]
+    fn rgb_spreads_and_scrolls_in_led_order() {
+        let render = |t| {
+            CanvasRenderer::new().render_with_globals(
+                &mapping(6),
+                &EffectSpec::RainbowCycle { speed: 1. },
+                None,
+                t,
+                &RenderGlobals::default(),
+            )
+        };
+        let f = render(0.);
+        assert_eq!(
+            [f[0], f[2], f[4]],
+            [
+                Color::new(255, 0, 0),
+                Color::new(0, 255, 0),
+                Color::new(0, 0, 255)
+            ]
+        );
+        assert_eq!(render(4.)[0], f[2]);
+    }
+    #[test]
+    fn music_has_a_silent_pulse_and_separates_bass_from_spectrum() {
+        use halo_core_types::{MusicColorStyle::*, MusicMode::*};
+        let g = RenderGlobals {
+            primary: Color::WHITE,
+            secondary: Color::WHITE,
+            ..Default::default()
+        };
+        let at = |mode, t, x, bands| {
+            sample_live(
+                Point2D { x, y: 0.5 },
+                &EffectSpec::Music {
+                    sensitivity: 1.,
+                    mode,
+                    color_style: PrimarySecondary,
+                },
+                t,
+                &g,
+                None,
+                &bands,
+            )
+        };
+        let quiet = at(Spectrum, 0., 0., [0.; 8]);
+        assert!(quiet.r > 0 && quiet.r < at(Spectrum, 3.5, 0., [0.; 8]).r);
+        let treble = [0., 0., 0., 0., 0., 0., 0., 1.];
+        assert_eq!(at(BassPulse, 0., 1., treble), quiet);
+        assert_eq!(at(Spectrum, 0., 1., treble), Color::WHITE);
+        assert_eq!(at(Spectrum, 0., 0., treble), quiet);
+        assert_eq!(
+            at(BassPulse, 0., 1., [1., 0., 0., 0., 0., 0., 0., 0.]),
+            Color::WHITE
+        );
+    }
     fn mapping(leds: usize) -> ChannelMapping {
         ChannelMapping {
             led_count_calibrated: false,
@@ -594,10 +721,7 @@ mod globals_tests {
             }
             channel.sync_mode = Some(DeviceSyncMode::FullDynamic);
             let frame = renderer.render_with_globals(&channel, &effect, None, 0.0, &globals);
-            if matches!(
-                effect,
-                EffectSpec::BreathingHalo { .. } | EffectSpec::RainbowCycle { .. }
-            ) {
+            if matches!(effect, EffectSpec::BreathingHalo { .. }) {
                 assert!(frame.iter().all(|c| *c == frame[0]));
             } else {
                 assert!(frame.iter().any(|c| *c != frame[0]), "{effect:?}");

@@ -12,12 +12,21 @@ function hsv(h:number,s=1,v=1) {
 }
 
 // Same seconds, world coordinates, byte quantization and phase as CanvasRenderer.
-export function sample(x:number,y:number,e:Effect,seconds:number,g:Globals):Color {
+export function sample(x:number,y:number,e:Effect,seconds:number,g:Globals,bands?:number[],grid?:Color[]|null):Color {
   const t=seconds*g.speed*('speed' in e?e.speed:1);
   const phase=(period:number)=>2*PI*t/period;
   switch(e.kind){
     case 'custom_leds': return e.per_led_colors[0]??rgb(0,0,0);
-    case 'rainbow_cycle': return hsv(t/12);
+    case 'rainbow_cycle': return hsv(x+t/12);
+    case 'music': {
+      const bass=e.mode==='bass_pulse',p=clamp(x)*7,i=Math.min(6,Math.floor(p));
+      const energy=!bands?0:bass?Math.max(bands[0],bands[1]):bands[i]+(bands[i+1]-bands[i])*(p-i);
+      const level=clamp(energy*e.sensitivity);
+      const idle=.19-.09*cos(phase(7));
+      const gain=bass?level:level*(.32+.68*clamp((y+level-.78)*4));
+      const color=e.color_style==='rainbow'?hsv((x*300+t*12)/360):mix(g.primary,g.secondary,bass?level:x);
+      return scale(color,idle+(1-idle)*gain);
+    }
     case 'spectrum_wave': {
       const a=e.angle_deg*PI/180;
       const proj=x*cos(a)+y*sin(a);
@@ -47,7 +56,13 @@ export function sample(x:number,y:number,e:Effect,seconds:number,g:Globals):Colo
       const drift=.5+.5*(sin(x*2.3-p*.9)*.7+sin(p)*.3);
       return scale(mix(rgb(246,194,139),rgb(232,155,114),drift),.93+.035*sin(p*1.7)+.018*sin(p*3.1+x)+.007*cos(p*5.2+y));
     }
-    case 'ambient_screen': return mix(g.primary,g.secondary,.5+.3*sin(x*2.1+t*.6)+.2*cos(y*1.7-t*.4));
+    case 'ambient_screen':
+      if(grid?.length===144){
+        const px=clamp(x)*15,py=clamp(y)*8,a=Math.min(14,Math.floor(px)),b=Math.min(7,Math.floor(py));
+        const row=(i:number)=>mix(grid[i*16+a],grid[i*16+a+1],px-a);
+        return scale(mix(row(b),row(b+1),py-b),e.brightness);
+      }
+      return mix(g.primary,g.secondary,.5+.3*sin(x*2.1+t*.6)+.2*cos(y*1.7-t*.4));
     case 'solid_color': return g.primary;
     case 'static_color': return scale(e.color,e.brightness);
   }

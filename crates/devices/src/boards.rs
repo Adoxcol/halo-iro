@@ -80,23 +80,15 @@ fn classify_parts(
         (GIGABYTE_VID, 0x5702 | 0x8297) if usage_page == 0xff89 && usage == 0xcc => {
             Some(BoardFamily::GigabyteLegacy)
         }
-        (ASUS_VID, 0x19af)
-            if (usage_page == 0xff72 && usage == 0x00a1)
-                || (usage_page >= 0xff00
-                    && product.is_some_and(|s| s.to_ascii_lowercase().contains("aura"))) =>
-        {
-            Some(BoardFamily::AsusAura)
-        }
-        (ASUS_VID, 0x18f3 | 0x1939 | 0x1a52 | 0x1aa6 | 0x1bed)
-            if usage_page >= 0xff00
-                && product.is_some_and(|s| s.to_ascii_lowercase().contains("aura")) =>
-        {
+        (ASUS_VID, 0x19af) if (usage_page, usage) == (0xff72, 0xa1) => Some(BoardFamily::AsusAura),
+        (ASUS_VID, 0x18f3 | 0x1939 | 0x1a52 | 0x1aa6 | 0x1bed) if usage_page >= 0xff00 => {
             Some(BoardFamily::AsusAura)
         }
         (MSI_VID | MSI_COMMON_VID, _)
             if usage_page >= 0xff00
                 || (usage_page == 0x0001
-                    && product.is_some_and(|s| s.to_ascii_lowercase().contains("mystic"))) =>
+                    && (usage == 0
+                        || product.is_some_and(|s| s.to_ascii_lowercase().contains("mystic")))) =>
         {
             Some(BoardFamily::MsiMysticLight)
         }
@@ -152,6 +144,10 @@ fn aura_query(h: &HidDevice, op: u8) -> Result<[u8; 65], DeviceError> {
     for _ in 0..4 {
         let mut r = [0; 65];
         let n = h.read_timeout(&mut r, 40).map_err(io)?;
+        // Report ID EC is part of the 65 bytes on Windows. Some transports prefix zero.
+        if n == 65 && r[0] == 0 && r[1] == 0xec {
+            r.copy_within(1..65, 0);
+        }
         if n >= 64 && r[..2] == [0xec, op & 0x7f] {
             return Ok(r);
         }
@@ -161,13 +157,17 @@ fn aura_query(h: &HidDevice, op: u8) -> Result<[u8; 65], DeviceError> {
 
 fn aura_lengths(config: &[u8; 65]) -> Option<Vec<usize>> {
     let table = &config[4..64];
-    if config[..2] != [0xec, 0x30] || !(1..=3).contains(&table[2]) {
+    if config[..2] != [0xec, 0x30] || !(1..=4).contains(&table[2]) {
         return None;
     }
     (0..table[2] as usize)
         .map(|i| {
             let count = table[6 + i * 6] as usize;
-            (1..=120).contains(&count).then_some(count)
+            match count {
+                0 | 255 => Some(30),
+                1..=254 => Some(count),
+                _ => None,
+            }
         })
         .collect()
 }
@@ -361,10 +361,7 @@ fn probe(api: &HidApi, d: &DeviceInfo, family: BoardFamily) -> Result<Board, Dev
             let name = std::str::from_utf8(&fw[2..18])
                 .map_err(io)?
                 .trim_end_matches('\0');
-            if !name.starts_with('A')
-                || !name.contains("-S")
-                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
                 return Err(io("Unknown Aura firmware"));
             }
             let table = aura_query(&h, 0xb0)?;
@@ -385,7 +382,7 @@ fn probe(api: &HidApi, d: &DeviceInfo, family: BoardFamily) -> Result<Board, Dev
                     default_sync_mode: mode,
                     hardware_label: format!("ARGB {}", index + 1),
                     default_led_count: n,
-                    max_led_count: n,
+                    max_led_count: n.max(120),
                     resizable: true,
                     requires_user_mapping: true,
                 })
@@ -619,11 +616,20 @@ impl RgbDevice for Board {
                 h.send_feature_report(&commit).map_err(io)
             }
             Protocol::AsusAura {
-                direct, previous, ..
+                direct,
+                previous,
+                aura_layout,
             } => {
                 if !direct[ch] {
+                    if aura_layout.is_some() && !direct.iter().any(|v| *v) {
+                        // Volatile mainboard selection of direct ARGB control, once per handle.
+                        let mut select = [0; 65];
+                        select[..5].copy_from_slice(&[0xec, 0x52, 0x53, 0, 1]);
+                        output(h, &select)?;
+                    }
+                    let first = aura_layout.map_or(1, |t| t.0);
                     let mut mode = [0; 65];
-                    mode[..6].copy_from_slice(&[0xec, 0x35, ch as u8 + 1, 0, 0, 0xff]);
+                    mode[..6].copy_from_slice(&[0xec, 0x35, ch as u8 + first, 0, 0, 0xff]);
                     output(h, &mode)?;
                     direct[ch] = true;
                 }
@@ -679,11 +685,13 @@ pub fn discover(
     devices: &mut Vec<Box<dyn RgbDevice>>,
 ) {
     let mut seen_pairs: HashSet<(u16, u16)> = HashSet::new();
-    let candidates: Vec<_> = api
+    let mut candidates: Vec<_> = api
         .device_list()
         .filter_map(|d| classify_info(d).map(|f| (d, f)))
         .collect();
 
+    // Composite boards can expose multiple vendor collections under the same PID.
+    candidates.sort_by_key(|(d, _)| (d.usage_page(), d.usage()) != (0xff72, 0x00a1));
     for (d, family) in candidates {
         let vid = d.vendor_id();
         let pid = d.product_id();
@@ -765,12 +773,17 @@ mod tests {
     }
 
     #[test]
-    fn aura_requires_explicit_lengths_and_applies_only_last_chunk() {
+    fn gen2_aura_uses_header_count_even_when_passive_lengths_are_zero() {
+        assert_eq!(
+            classify_parts(0xb05, 0x1bed, 0xff72, 0xa1, None),
+            Some(BoardFamily::AsusAura)
+        );
+        assert_eq!(classify_parts(0xb05, 0x19af, 0xff72, 2, Some("Aura")), None);
         let mut cfg = [0; 65];
         cfg[..2].copy_from_slice(&[0xec, 0x30]);
         cfg[6] = 2;
         cfg[10] = 12;
-        assert!(aura_lengths(&cfg).is_none());
+        assert_eq!(aura_lengths(&cfg), Some(vec![12, 30]));
         cfg[16] = 42;
         assert_eq!(aura_lengths(&cfg), Some(vec![12, 42]));
         assert_eq!(
