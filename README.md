@@ -1,10 +1,14 @@
-# halo-iro v0.5 (Beta)
+<p align="center">
+  <img src="docs/assets/readme-hero.png" alt="halo-iro v0.5 beta" width="760" />
+</p>
+
+# halo-iro v0.5 beta
 
 halo-iro is a free, open-source lighting controller for Windows. Arrange a keyboard, fans, memory and room lights in one scene, or give each device its own colors. Close the window and the background app keeps the lights running.
 
 ## Getting started
 
-Download the [Windows x64 beta](https://github.com/fahim-dskun/halo-iro/releases/tag/v0.5.0). For the portable version, extract the entire ZIP and run **halo-iro.exe**. Keep **halo-iro-daemon.exe** beside it. This beta is unsigned, so Windows may show a SmartScreen warning.
+Download the [Windows x64 beta](https://github.com/fahim-dskun/halo-iro/releases/tag/v0.5). For the portable version, extract the entire ZIP and run **halo-iro.exe**. Keep **halo-iro-daemon.exe** beside it. This beta is unsigned, so Windows may show a SmartScreen warning.
 
 1. Open **Guided Device Setup** in **Settings**. Select a channel to light it cyan, then name it and choose a device shape. Hide any unused headers.
 2. For an addressable strip, adjust **LED count** until the last LED is red. For a mirrored fan hub, count one fan. **Auto** restores the recommended count.
