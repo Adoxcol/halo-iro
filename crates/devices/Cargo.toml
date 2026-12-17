@@ -12,3 +12,4 @@ halo-bus-lamparray = { path = "../bus-lamparray" }
 hidapi.workspace = true
 halo-effect-engine = { path = "../effect-engine" }
 serde.workspace = true
+serde_json.workspace = true

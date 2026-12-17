@@ -12,6 +12,8 @@ export type DeviceTemplate =
 
 export type EffectKind =
   | 'custom_leds'
+  | 'halo_iro'
+  | 'halo_iro_v2'
   | 'music'
   | 'rainbow_cycle'
   | 'pastel_diffusion'
@@ -21,10 +23,27 @@ export type EffectKind =
   | 'solid_color'
   | 'aurora_drift'
   | 'warm_candle'
-  | 'ambient_screen';
+  | 'starlight'
+  | 'color_shift'
+  | 'ambient_screen'
+  | 'neon_shift'
+  | 'plasma_flow'
+  | 'fire_ember'
+  | 'digital_rain';
+
+export type AmbientPictureMode = 'standard' | 'vivid' | 'cinema';
+
+export type CustomAnimationMode = 'static' | 'breathing' | 'cycle' | 'music_reactive';
+export type CustomCycleMotion = 'auto' | 'circular' | 'top_to_bottom';
 
 export type DeviceSyncMode = 'static_only' | 'full_dynamic';
 export type DeviceCategory = 'keyboard'|'mouse'|'case_fans'|'aio_cooler'|'gpu'|'ram'|'motherboard'|'led_strip'|'headset'|'desk_mat'|'other';
+
+export interface ColorCalibration {
+  r: number;
+  g: number;
+  b: number;
+}
 
 export interface ChannelMapping {
   sync_mode?: DeviceSyncMode | null;
@@ -36,6 +55,7 @@ export interface ChannelMapping {
   category?: DeviceCategory;
   auto_classified?: boolean;
   hidden?: boolean;
+  locked?: boolean;
   is_webhid_peripheral?: boolean;
   hardware_label: string;
   max_led_count?: number;
@@ -62,6 +82,32 @@ export interface ConflictItem {
   severity: string;
   note: string;
   policy?: 'pause' | 'yield' | 'ignore';
+}
+
+export type NetworkLightProtocol =
+  | 'wled_drgb'
+  | 'wled_warls'
+  | 'ddp'
+  | 'e131_sacn'
+  | 'lifx'
+  | 'philips_wiz'
+  | 'govee'
+  | 'yeelight'
+  | 'elgato_light'
+  | 'nanoleaf'
+  | 'philips_hue'
+  | 'kasa_smart';
+
+export interface NetworkLightTarget {
+  id: string;
+  name: string;
+  protocol: NetworkLightProtocol;
+  host: string;
+  port?: number | null;
+  led_count: number;
+  universe: number;
+  token?: string | null;
+  enabled: boolean;
 }
 
 export interface PawnIoStatus {

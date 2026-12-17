@@ -240,47 +240,97 @@ impl Drop for BusGuard {
 
 pub struct Controller {
     file: File,
+    pub label: String,
 }
 impl Controller {
     pub fn open(opt_in: bool) -> Result<Self, PawnIoError> {
+        let all = Self::open_all(opt_in)?;
+        all.into_iter()
+            .next()
+            .ok_or_else(|| io("No SMBus adapter detected"))
+    }
+
+    pub fn open_all(opt_in: bool) -> Result<Vec<Self>, PawnIoError> {
         if !opt_in {
             return Err(PawnIoError::OptedOut);
         }
         service_state()?;
+        let mut controllers = Vec::new();
         let mut errors = Vec::new();
-        for module in [MODULE_AMD_PIIX4, MODULE_INTEL_I801] {
+
+        let load_mod = |module: &str,
+                        expected_vendor: Option<u16>,
+                        label: &str|
+         -> Result<Self, PawnIoError> {
             let file = open_device()?;
-            let result = (|| {
-                let path = locate_module(module).ok_or_else(|| {
-                    io(format!(
-                        "{module} not found; download the official signed SMBus modules into {}",
-                        modules_dir().display()
-                    ))
-                })?;
-                let blob =
-                    std::fs::read(&path).map_err(|e| io(format!("{}: {e}", path.display())))?;
-                let controller = Self { file };
-                let _guard = BusGuard::acquire()?;
-                controller.ioctl(0x821, &blob, &mut [])?;
-                let mut identity = [0u64; 3];
-                controller.call("ioctl_identity", &[], &mut identity)?;
-                let vendor = identity[2] as u16;
-                if identity[1] == 0
-                    || !matches!(
-                        (module, vendor),
-                        (MODULE_AMD_PIIX4, 0x1022) | (MODULE_INTEL_I801, 0x8086)
-                    )
-                {
-                    return Err(io("Unexpected SMBus PCI identity"));
+            let path = locate_module(module).ok_or_else(|| {
+                io(format!(
+                    "{module} not found; download the official signed SMBus modules into {}",
+                    modules_dir().display()
+                ))
+            })?;
+            let blob = std::fs::read(&path).map_err(|e| io(format!("{}: {e}", path.display())))?;
+            let controller = Self {
+                file,
+                label: label.to_string(),
+            };
+            let _guard = BusGuard::acquire()?;
+            controller.ioctl(0x821, &blob, &mut [])?;
+            let mut identity = [0u64; 3];
+            controller.call("ioctl_identity", &[], &mut identity)?;
+            let vendor = identity[2] as u16;
+            if identity[1] == 0 || expected_vendor.is_some_and(|exp| vendor != exp) {
+                return Err(io("Unexpected SMBus PCI identity"));
+            }
+            Ok(controller)
+        };
+
+        // AMD PIIX4 exposes primary (port 0) and secondary (port 1) SMBus buses.
+        match load_mod(MODULE_AMD_PIIX4, Some(0x1022), "AMD PIIX4 Port 0") {
+            Ok(bus0) => {
+                controllers.push(bus0);
+                if let Ok(bus1) = load_mod(MODULE_AMD_PIIX4, Some(0x1022), "AMD PIIX4 Port 1") {
+                    let ok = BusGuard::acquire()
+                        .and_then(|_| bus1.call("ioctl_piix4_port_sel", &[1], &mut []))
+                        .is_ok();
+                    if ok {
+                        controllers.push(bus1);
+                    }
                 }
-                Ok(controller)
-            })();
-            match result {
-                Ok(bus) => return Ok(bus),
-                Err(e) => errors.push(format!("{module}: {e}")),
+            }
+            Err(e) => errors.push(format!("{MODULE_AMD_PIIX4}: {e}")),
+        }
+
+        if controllers.is_empty() {
+            match load_mod(MODULE_INTEL_I801, Some(0x8086), "Intel I801") {
+                Ok(bus) => controllers.push(bus),
+                Err(e) => errors.push(format!("{MODULE_INTEL_I801}: {e}")),
             }
         }
-        Err(io(errors.join(", ")))
+
+        if let Ok(bus) = load_mod(MODULE_NUVOTON_NCT6793, None, "Nuvoton NCT6793") {
+            controllers.push(bus);
+        }
+        for idx in 0u64..=1 {
+            if let Ok(bus) = load_mod(
+                MODULE_INTEL_SKYLAKE_IMC,
+                None,
+                &format!("Intel Skylake IMC {idx}"),
+            ) {
+                let ok = BusGuard::acquire()
+                    .and_then(|_| bus.call("ioctl_smbus_index", &[idx], &mut []))
+                    .is_ok();
+                if ok {
+                    controllers.push(bus);
+                }
+            }
+        }
+
+        if controllers.is_empty() {
+            Err(io(errors.join(", ")))
+        } else {
+            Ok(controllers)
+        }
     }
     fn ioctl(&self, n: u32, input: &[u8], out: &mut [u64]) -> Result<(), PawnIoError> {
         let mut written = 0;
@@ -321,9 +371,13 @@ impl Controller {
         r: u8,
         word: bool,
     ) -> Result<u16, PawnIoError> {
-        if !matches!((a,r,word),(0x18..=0x1f|0x58..=0x5f,0x40|0x42..=0x44|0xa0..=0xaf,false)|
-            (0x20..=0x23|0x39..=0x3c,0x81|0xa0..=0xaf,false)|(0x58..=0x67,1..=4|6,true))
-        {
+        if !matches!(
+            (a, r, word),
+            (0x18..=0x1f | 0x58..=0x5f, 0x40 | 0x42..=0x44 | 0xa0..=0xaf, false)
+                | (0x20..=0x23 | 0x39..=0x3c, 0x81 | 0xa0..=0xaf, false)
+                | (0x58..=0x67, 1..=4 | 6, true)
+                | (0x67, 0xeb | 0xed, true)
+        ) {
             return Err(io("Invalid DIMM query"));
         }
         let mut data = [0];
@@ -348,10 +402,13 @@ impl Controller {
             (0x18..=0x1f | 0x58..=0x5f, 0xb0..=0xb2, false) => true,
             (0x58..=0x67, 8, false) => matches!(value, 0x53 | 0x44),
             (0x58..=0x67, 9 | 0x20 | 0x50..=0x73, false) => true,
+            (0x67, 0x28, false) => value == 0x0f,
+            (0x67, 0xe1, false) => value == 0x01,
             (0x20..=0x23 | 0x39..=0x3c, 0, true) => {
                 matches!(value.swap_bytes(),0x1025..=0x102a|0x1030..=0x1035|0x820f|0x82ee..=0x82f0|0x8300..=0x8307|0x8340..=0x8347|0x8380..=0x8387)
             }
             (0x20..=0x23 | 0x39..=0x3c, 1, false) => true,
+            (0x27, 0x11..=0xbf | 0xe1 | 0xe3..=0xe5, false) => true,
             _ => false,
         };
         if !allowed || (!word && value > 255) {
@@ -369,6 +426,112 @@ impl Controller {
             &mut [],
         )
     }
+    /// Read-only SMBus byte probe (`I2C_SMBUS_BYTE`) for HyperX DRAM (`0x27`) or Patriot Viper (`0x77`).
+    pub fn dimm_probe_byte(&self, _guard: &BusGuard, addr: u8) -> Result<u8, PawnIoError> {
+        if !matches!(addr, 0x27 | 0x77) {
+            return Err(io("Invalid DIMM probe address"));
+        }
+        let mut out = [0];
+        self.call("ioctl_smbus_xfer", &[addr.into(), 1, 0, 1], &mut out)?;
+        u8::try_from(out[0]).map_err(io)
+    }
+    /// Read-only check if a DDR4 SPD slot (`0x50..=0x53`) exists and reports SDRAM type `0x0C` (DDR4).
+    pub fn is_ddr4_slot_populated(&self, _guard: &BusGuard, spd_addr: u8) -> bool {
+        if !(0x50..=0x53).contains(&spd_addr) {
+            return false;
+        }
+        let mut out = [0];
+        self.call("ioctl_smbus_xfer", &[spd_addr.into(), 1, 0x02, 2], &mut out)
+            .is_ok()
+            && out[0] == 0x0c
+    }
+    /// Patriot Viper SMBus dual-byte register write on `0x77`.
+    pub fn viper_write(
+        &self,
+        _guard: &BusGuard,
+        addr: u8,
+        reg: u8,
+        val0: u8,
+        val1: u8,
+        val2: u8,
+    ) -> Result<(), PawnIoError> {
+        if addr != 0x77 {
+            return Err(io("Invalid Patriot Viper address"));
+        }
+        self.call(
+            "ioctl_smbus_xfer",
+            &[addr.into(), 0, reg.into(), 2, val0.into()],
+            &mut [],
+        )?;
+        self.call(
+            "ioctl_smbus_xfer",
+            &[addr.into(), 0, val2.into(), 2, val1.into()],
+            &mut [],
+        )
+    }
+    /// Read SMBus block from DMI-verified ASRock Polychrome controller (`0x6A`, reg `0x00` or `0x33`).
+    pub fn asrock_read_block(
+        &self,
+        _guard: &BusGuard,
+        addr: u8,
+        cmd: u8,
+    ) -> Result<Vec<u8>, PawnIoError> {
+        if addr != 0x6a || !matches!(cmd, 0x00 | 0x33) {
+            return Err(io("Invalid ASRock SMBus block read"));
+        }
+        let mut out = [0u64; 5];
+        self.call(
+            "ioctl_smbus_xfer",
+            &[addr.into(), 1, cmd.into(), 5],
+            &mut out,
+        )?;
+        let len = (out[0] as usize).min(32);
+        let mut bytes = Vec::with_capacity(len);
+        for word in &out[1..] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.truncate(len);
+        Ok(bytes)
+    }
+    /// Write SMBus block to DMI-verified ASRock Polychrome controller (`0x6A`, regs `0x30..=0x35`).
+    pub fn asrock_write_block(
+        &self,
+        _guard: &BusGuard,
+        addr: u8,
+        cmd: u8,
+        data: &[u8],
+    ) -> Result<(), PawnIoError> {
+        if addr != 0x6a || !(0x30..=0x35).contains(&cmd) || data.is_empty() || data.len() > 32 {
+            return Err(io("Invalid ASRock SMBus block write"));
+        }
+        let mut args = vec![addr.into(), 0u64, cmd.into(), 5u64, data.len() as u64];
+        for chunk in data.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            args.push(u64::from_le_bytes(word));
+        }
+        self.call("ioctl_smbus_xfer", &args, &mut [])
+    }
+    /// Write up to 32-byte SMBus block data to Gigabyte RGB Fusion 2 DRAM (`0x67`, cmd `0x20`).
+    pub fn dimm_write_fusion2_block(
+        &self,
+        _guard: &BusGuard,
+        addr: u8,
+        cmd: u8,
+        data: &[u8],
+    ) -> Result<(), PawnIoError> {
+        if addr != 0x67 || cmd != 0x20 || data.is_empty() || data.len() > 32 {
+            return Err(io("Invalid Fusion2 DRAM block transfer"));
+        }
+        // I2C_SMBUS_BLOCK_DATA = 5 in PawnIO ioctl_smbus_xfer expects length + payload words.
+        let mut args = vec![addr.into(), 0u64, cmd.into(), 5u64, data.len() as u64];
+        for chunk in data.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            args.push(u64::from_le_bytes(word));
+        }
+        self.call("ioctl_smbus_xfer", &args, &mut [])
+    }
     /// Read-only RAM catalog probes. No selector writes, address assignment,
     /// PMIC access or SPD hub transactions. Guard is mandatory at the API boundary.
     pub fn read_catalog(&self, _guard: &BusGuard, a: u8, r: u8) -> Result<u8, PawnIoError> {
@@ -380,9 +543,10 @@ impl Controller {
         self.call("ioctl_smbus_xfer", &[a.into(), 1, r.into(), 2], &mut data)?;
         u8::try_from(data[0]).map_err(io)
     }
-    /// Only the ENE address window and documented register selectors are exposed.
+    /// Only the ENE lighting/motherboard address windows and documented register selectors are exposed.
     pub fn read_ene(&self, _guard: &BusGuard, addr: u8, reg: u8) -> Result<u8, PawnIoError> {
-        if !(0x70..=0x76).contains(&addr) || !(reg == 0x81 || (0xa0..=0xaf).contains(&reg)) {
+        let valid_addr = (0x70..=0x76).contains(&addr) || matches!(addr, 0x40 | 0x4e | 0x4f);
+        if !valid_addr || !(reg == 0x81 || (0xa0..=0xaf).contains(&reg)) {
             return Err(io("Invalid ENE read"));
         }
         let mut out = [0];
@@ -399,8 +563,20 @@ impl Controller {
         addr: u8,
         register: u16,
     ) -> Result<(), PawnIoError> {
-        if !(0x70..=0x76).contains(&addr)
-            || !matches!(register,0x1000..=0x100f | 0x1030..=0x1035 | 0x1c02 | 0x8000..=0x800e | 0x8010..=0x801e | 0x8020..=0x8023 | 0x80a0 | 0x8100..=0x811d | 0x8160..=0x817d)
+        let valid_addr = (0x70..=0x76).contains(&addr) || matches!(addr, 0x40 | 0x4e | 0x4f);
+        if !valid_addr
+            || !matches!(
+                register,
+                0x1000..=0x100f
+                    | 0x1030..=0x1035
+                    | 0x1c02..=0x1c03
+                    | 0x8000..=0x800e
+                    | 0x8010..=0x801e
+                    | 0x8020..=0x8023
+                    | 0x80a0
+                    | 0x8100..=0x813f
+                    | 0x8160..=0x819f
+            )
         {
             return Err(io("Invalid ENE register"));
         }
@@ -411,7 +587,8 @@ impl Controller {
         )
     }
     pub fn write_ene(&self, _guard: &BusGuard, addr: u8, value: u8) -> Result<(), PawnIoError> {
-        if !(0x70..=0x76).contains(&addr) {
+        let valid_addr = (0x70..=0x76).contains(&addr) || matches!(addr, 0x40 | 0x4e | 0x4f);
+        if !valid_addr {
             return Err(io("Invalid ENE address"));
         }
         self.call(

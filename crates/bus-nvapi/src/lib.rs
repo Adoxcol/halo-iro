@@ -8,9 +8,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[cfg(windows)]
+pub mod amd;
+#[cfg(windows)]
 pub mod playback;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use amd::AmdSession;
 #[cfg(windows)]
 pub use windows::Session;
 
@@ -19,6 +23,8 @@ pub const NVAPI_ID_ENUM_PHYSICAL_GPUS: u32 = 0xE5AC_921F;
 pub const NVAPI_ID_GPU_GET_PCI_IDENTIFIERS: u32 = 0x2DDF_B66E;
 pub const NVAPI_ID_I2C_READ_EX: u32 = 0x4D7B_0709;
 pub const NVAPI_ID_I2C_WRITE_EX: u32 = 0x283A_C65A;
+pub const NVAPI_ID_CLIENT_ILLUM_ZONES_GET_CONTROL: u32 = 0x3DBF_5764;
+pub const NVAPI_ID_CLIENT_ILLUM_ZONES_SET_CONTROL: u32 = 0x197D_065E;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectedNvidiaGpu {
@@ -26,6 +32,37 @@ pub struct DetectedNvidiaGpu {
     pub pci_device_id: u32,
     pub pci_subsystem_id: u32,
     pub vendor_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedAmdGpu {
+    pub index: usize,
+    pub adapter_index: i32,
+    pub pci_device_id: u32,
+    pub pci_subsystem_id: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IllumZoneInfo {
+    pub index: usize,
+    pub zone_type: u32,
+}
+
+/// Safe trait for native NVAPI GPU illumination zones (NVIDIA Founders Edition / NVFC).
+pub trait GpuIllumTransport: Send + Sync {
+    fn probe_illum_zones(&mut self, gpu_index: usize) -> Result<Vec<IllumZoneInfo>, NvApiError>;
+    #[allow(clippy::too_many_arguments)]
+    fn set_illum_zone_rgb(
+        &mut self,
+        gpu_index: usize,
+        zone_index: usize,
+        r: u8,
+        g: u8,
+        b: u8,
+        brightness_pct: u8,
+        treats_rgbw_as_rgb: bool,
+    ) -> Result<(), NvApiError>;
 }
 
 #[derive(Debug, Error)]

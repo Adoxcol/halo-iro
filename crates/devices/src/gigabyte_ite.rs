@@ -168,8 +168,9 @@ impl GigabyteIteDriver {
         if candidates.next().is_some() {
             return Err(DeviceError::Io("Multiple IT5711 controllers match".into()));
         }
-        // Header numbering is board-specific. Verify the board before selecting any report.
-        let board = std::process::Command::new(r"C:\Windows\System32\reg.exe")
+        // Read motherboard model name from DMI/BIOS registry without restricting to one board;
+        // controller identity is positively gated by the read-only `0x60` firmware query below.
+        let board_model = std::process::Command::new(r"C:\Windows\System32\reg.exe")
             .args([
                 "query",
                 r"HKLM\HARDWARE\DESCRIPTION\System\BIOS",
@@ -177,15 +178,15 @@ impl GigabyteIteDriver {
                 "BaseBoardProduct",
             ])
             .output()
-            .map_err(|e| DeviceError::Io(e.to_string()))?;
-        if !board.status.success()
-            || !String::from_utf8_lossy(&board.stdout).lines().any(|s| {
-                s.split_once("REG_SZ")
-                    .is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("X870 GAMING WIFI6"))
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .find_map(|s| s.split_once("REG_SZ").map(|(_, v)| v.trim().to_string()))
             })
-        {
-            return Ok(None);
-        }
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Fusion 2 IT5711 Motherboard".to_string());
         let h = api
             .open_path(info.path())
             .map_err(|e| DeviceError::Io(e.to_string()))?;
@@ -227,7 +228,7 @@ impl GigabyteIteDriver {
                 default_sync_mode: halo_core_types::DeviceSyncMode::FullDynamic,
                 id: "gigabyte-ite-5711".into(),
                 vendor: "Gigabyte".into(),
-                model: "X870 GAMING WIFI6".into(),
+                model: board_model,
                 bus: DeviceBus::UsbHid,
                 requires_pawnio: false,
                 fully_supported: true,
@@ -378,7 +379,10 @@ mod tests {
     fn onboard_modes_only_select_the_requested_header() {
         use halo_core_types::{EffectSpec, Handoff};
         let mut s = Handoff {
-            effect: EffectSpec::RainbowCycle { speed: 1. },
+            effect: EffectSpec::RainbowCycle {
+                speed: 1.,
+                palette: None,
+            },
             primary: Color::new(12, 34, 56),
             secondary: Color::BLACK,
             brightness: 0.5,

@@ -64,6 +64,68 @@ fn a75_key_position(id: u8) -> Point2D {
     }
 }
 
+/// Per-device RGB channel calibration multipliers (`0.0..=1.0`, default `1.0`).
+/// Applied once when translating intended scene colors into device hardware output.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ColorCalibration {
+    #[serde(default = "unit_density")]
+    pub r: f32,
+    #[serde(default = "unit_density")]
+    pub g: f32,
+    #[serde(default = "unit_density")]
+    pub b: f32,
+}
+
+impl Default for ColorCalibration {
+    fn default() -> Self {
+        Self {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+        }
+    }
+}
+
+impl ColorCalibration {
+    pub fn clamped(self) -> Self {
+        let clamp = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        };
+        Self {
+            r: clamp(self.r),
+            g: clamp(self.g),
+            b: clamp(self.b),
+        }
+    }
+
+    pub fn is_identity(self) -> bool {
+        let c = self.clamped();
+        (c.r - 1.0).abs() < 1e-4 && (c.g - 1.0).abs() < 1e-4 && (c.b - 1.0).abs() < 1e-4
+    }
+
+    pub fn apply(self, color: Color) -> Color {
+        let c = self.clamped();
+        Color {
+            r: ((color.r as f32) * c.r).round().clamp(0.0, 255.0) as u8,
+            g: ((color.g as f32) * c.g).round().clamp(0.0, 255.0) as u8,
+            b: ((color.b as f32) * c.b).round().clamp(0.0, 255.0) as u8,
+        }
+    }
+
+    pub fn apply_slice(self, colors: &mut [Color]) {
+        if self.is_identity() {
+            return;
+        }
+        for c in colors {
+            *c = self.apply(*c);
+        }
+    }
+}
+
 /// Core RGB color value (8-bit per channel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Color {
@@ -322,6 +384,8 @@ pub struct ChannelMapping {
     pub auto_classified: bool,
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default)]
+    pub locked: bool,
     /// Populated only from a live descriptor, never from a saved file.
     #[serde(skip)]
     pub physical_positions: Vec<Point2D>,
@@ -564,32 +628,94 @@ pub enum MusicColorStyle {
     PrimarySecondary,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomAnimationMode {
+    #[default]
+    Static,
+    Breathing,
+    Cycle,
+    MusicReactive,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomCycleMotion {
+    #[default]
+    Auto,
+    Circular,
+    TopToBottom,
+}
+
+fn is_default_value<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+fn is_unit_f32(v: &f32) -> bool {
+    (*v - 1.0).abs() <= 1e-5
+}
+
 /// Active lighting effect configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EffectSpec {
     Music {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
         sensitivity: f32,
         mode: MusicMode,
         color_style: MusicColorStyle,
     },
-    /// Physical LED order, independent of the channel's canvas transform.
+    /// Physical LED order, independent of the channel's canvas transform, with optional animation overlay.
     CustomLeds {
         per_led_colors: Vec<Color>,
+        #[serde(default, skip_serializing_if = "is_default_value")]
+        animation: CustomAnimationMode,
+        #[serde(default, skip_serializing_if = "is_default_value")]
+        motion: CustomCycleMotion,
+        #[serde(default = "unit_density", skip_serializing_if = "is_unit_f32")]
+        speed: f32,
+        #[serde(default = "unit_density", skip_serializing_if = "is_unit_f32")]
+        sensitivity: f32,
+    },
+    /// Smooth holographic pastel pink, lavender, and blue cycle with brief soft yellow shimmer.
+    HaloIro {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
+        speed: f32,
+        brightness: f32,
+        #[serde(default = "unit_density")]
+        density: f32,
+        #[serde(default)]
+        angle_deg: f32,
+    },
+    /// Smooth Lavender -> Pink -> Warm Orange-Yellow loop.
+    HaloIroV2 {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
+        speed: f32,
+        brightness: f32,
+        #[serde(default = "unit_density")]
+        density: f32,
+        #[serde(default)]
+        angle_deg: f32,
     },
     PastelDiffusion {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
         speed: f32,
         brightness: f32,
     },
     #[serde(alias = "static")]
-    StaticColor {
-        color: Color,
-        brightness: f32,
-    },
+    StaticColor { color: Color, brightness: f32 },
     RainbowCycle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
         speed: f32,
     },
     SpectrumWave {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
         #[serde(default = "unit_density")]
         density: f32,
         #[serde(default)]
@@ -611,19 +737,119 @@ pub enum EffectSpec {
     SolidColor,
     /// Slow organic ribbons blending the global primary and secondary colors.
     AuroraDrift {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
         speed: f32,
     },
     /// Gentle amber-to-peach candle glow with a soft flicker.
     WarmCandle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
         speed: f32,
+    },
+    /// Sparkling multi-zone starlight shimmer in the active pastel palette.
+    Starlight {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
+        speed: f32,
+        #[serde(default = "unit_density")]
+        density: f32,
+        #[serde(default = "unit_density")]
+        brightness: f32,
+    },
+    /// Smooth temporal crossfade cycling between primary and secondary tints.
+    ColorShift {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
+        speed: f32,
+        #[serde(default = "unit_density")]
+        brightness: f32,
     },
     /// Mirrors the captured monitor content onto the mapped LEDs. When no
     /// screen frame is available the renderer falls back to a smooth blend of
     /// the global primary/secondary colors (UAC prompts, lock screen, ...).
     AmbientScreen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
         speed: f32,
         brightness: f32,
+        #[serde(default)]
+        picture_mode: AmbientPictureMode,
     },
+    /// High-contrast cyan-to-magenta cyber neon wave with diagonal motion.
+    NeonShift {
+        speed: f32,
+        #[serde(default = "unit_density")]
+        brightness: f32,
+        /// Optional editable palette; absent preserves the original neon colors.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
+    },
+    /// Multi-harmonic swirling plasma field across the 2D canvas.
+    PlasmaFlow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
+        speed: f32,
+        #[serde(default = "unit_density")]
+        density: f32,
+        #[serde(default = "unit_density")]
+        brightness: f32,
+    },
+    /// Warm rising flame gradient with organic ember glow.
+    FireEmber {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
+        speed: f32,
+        #[serde(default = "unit_density")]
+        brightness: f32,
+    },
+    /// Cascading emerald/cyan digital rain columns across the layout.
+    DigitalRain {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        palette: Option<Vec<Color>>,
+        speed: f32,
+        #[serde(default = "unit_density")]
+        density: f32,
+        #[serde(default = "unit_density")]
+        brightness: f32,
+    },
+}
+
+impl EffectSpec {
+    /// Optional explicit palette; empty arrays are treated as the legacy palette.
+    pub fn palette_colors(&self) -> Option<&[Color]> {
+        match self {
+            Self::Music { palette, .. }
+            | Self::HaloIro { palette, .. }
+            | Self::HaloIroV2 { palette, .. }
+            | Self::PastelDiffusion { palette, .. }
+            | Self::RainbowCycle { palette, .. }
+            | Self::SpectrumWave { palette, .. }
+            | Self::AuroraDrift { palette, .. }
+            | Self::WarmCandle { palette, .. }
+            | Self::Starlight { palette, .. }
+            | Self::ColorShift { palette, .. }
+            | Self::AmbientScreen { palette, .. }
+            | Self::NeonShift { palette, .. }
+            | Self::PlasmaFlow { palette, .. }
+            | Self::FireEmber { palette, .. }
+            | Self::DigitalRain { palette, .. } => palette.as_deref().filter(|p| !p.is_empty()),
+            _ => None,
+        }
+    }
+}
+
+/// Color grading applied to `EffectSpec::AmbientScreen` captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmbientPictureMode {
+    /// Natural sRGB screen mirror without extra saturation or warmth.
+    #[default]
+    Standard,
+    /// Punchier chroma boost for colorful desktop apps and games.
+    Vivid,
+    /// Slightly warmer, softer highlight roll-off suited for movies.
+    Cinema,
 }
 
 fn unit_density() -> f32 {
@@ -632,9 +858,12 @@ fn unit_density() -> f32 {
 
 impl Default for EffectSpec {
     fn default() -> Self {
-        Self::PastelDiffusion {
-            speed: 0.45,
-            brightness: 0.9,
+        Self::HaloIro {
+            speed: 1.0,
+            brightness: 0.95,
+            density: 1.0,
+            angle_deg: 0.0,
+            palette: None,
         }
     }
 }
@@ -661,11 +890,21 @@ pub struct SceneProfile {
 
 /// Seed profiles created on first run whenever the saved config has none.
 pub fn default_profiles() -> Vec<SceneProfile> {
+    let pink = Color {
+        r: 248,
+        g: 178,
+        b: 218,
+    }; // #F8B2DA
     let lavender = Color {
         r: 200,
         g: 161,
         b: 234,
     }; // #C8A1EA
+    let blue = Color {
+        r: 162,
+        g: 214,
+        b: 250,
+    }; // #A2D6FA
     let cyan = Color {
         r: 158,
         g: 231,
@@ -673,10 +912,47 @@ pub fn default_profiles() -> Vec<SceneProfile> {
     }; // #9EE7E5
     vec![
         SceneProfile {
+            name: "halo-iro".into(),
+            effect: EffectSpec::HaloIro {
+                speed: 1.0,
+                brightness: 0.95,
+                density: 1.0,
+                angle_deg: 0.0,
+                palette: None,
+            },
+            brightness: 1.0,
+            speed: 1.0,
+            primary_color: pink,
+            secondary_color: blue,
+        },
+        SceneProfile {
+            name: "halo-iro v2".into(),
+            effect: EffectSpec::HaloIroV2 {
+                speed: 1.0,
+                brightness: 0.95,
+                density: 1.0,
+                angle_deg: 0.0,
+                palette: None,
+            },
+            brightness: 1.0,
+            speed: 1.0,
+            primary_color: Color {
+                r: 182,
+                g: 122,
+                b: 255,
+            },
+            secondary_color: Color {
+                r: 255,
+                g: 194,
+                b: 72,
+            },
+        },
+        SceneProfile {
             name: "Pastel Daylight".into(),
             effect: EffectSpec::PastelDiffusion {
                 speed: 0.45,
                 brightness: 0.9,
+                palette: None,
             },
             brightness: 1.0,
             speed: 1.0,
@@ -699,7 +975,10 @@ pub fn default_profiles() -> Vec<SceneProfile> {
         },
         SceneProfile {
             name: "Warm Desk".into(),
-            effect: EffectSpec::WarmCandle { speed: 0.35 },
+            effect: EffectSpec::WarmCandle {
+                speed: 0.35,
+                palette: None,
+            },
             brightness: 0.6,
             speed: 0.8,
             primary_color: Color {
@@ -724,6 +1003,10 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HaloConfig {
+    #[serde(default = "default_true")]
+    pub auto_updates: bool,
+    #[serde(default)]
+    pub beta_updates: bool,
     #[serde(default)]
     pub onboarding_completed: bool,
     #[serde(default = "default_true")]
@@ -755,6 +1038,9 @@ pub struct HaloConfig {
     /// Per-device brightness/effect/color overrides keyed by `mapping_key`.
     #[serde(default)]
     pub device_overrides: HashMap<String, DeviceOverride>,
+    /// Per-device RGB channel calibration profiles keyed by `mapping_key` (or `ble::<address>`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub color_calibrations: HashMap<String, ColorCalibration>,
     /// Master switch for the time-of-day profile scheduler.
     #[serde(default)]
     pub schedule_enabled: bool,
@@ -764,6 +1050,57 @@ pub struct HaloConfig {
     /// Idle auto-blackout: minutes of user-input inactivity, `None` = disabled.
     #[serde(default)]
     pub idle_timeout_minutes: Option<u32>,
+    /// Optional networked WLED / DDP / E1.31 sACN controllers.
+    #[serde(default)]
+    pub network_devices: Vec<NetworkLightTarget>,
+    /// Enable local OpenRGB SDK TCP server (`127.0.0.1:6742`, ORGB v0-v6).
+    #[serde(default)]
+    pub openrgb_sdk_server: bool,
+    /// Schema revision for automatic one-time defaults upgrades.
+    #[serde(default)]
+    pub config_version: u32,
+}
+
+const CURRENT_CONFIG_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkLightProtocol {
+    #[default]
+    WledDrgb,
+    WledWarls,
+    Ddp,
+    E131Sacn,
+    Lifx,
+    PhilipsWiz,
+    Govee,
+    Yeelight,
+    ElgatoLight,
+    Nanoleaf,
+    PhilipsHue,
+    KasaSmart,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkLightTarget {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub protocol: NetworkLightProtocol,
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    pub led_count: usize,
+    #[serde(default = "default_universe")]
+    pub universe: u16,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_universe() -> u16 {
+    1
 }
 
 /// Per-device overrides applied on top of the global scene. Every field is
@@ -797,6 +1134,8 @@ impl Default for HaloConfig {
     fn default() -> Self {
         Self {
             onboarding_completed: false,
+            auto_updates: true,
+            beta_updates: false,
             prompt_admin_on_launch: true,
             keep_hardware_animating_on_quit: true,
             experimental_devices: true,
@@ -820,11 +1159,15 @@ impl Default for HaloConfig {
                 b: 229,
             },
             profiles: default_profiles(),
-            active_profile: Some("Pastel Daylight".into()),
+            active_profile: Some("halo-iro".into()),
             device_overrides: HashMap::new(),
+            color_calibrations: HashMap::new(),
             schedule_enabled: false,
             schedule: Vec::new(),
             idle_timeout_minutes: None,
+            network_devices: Vec::new(),
+            openrgb_sdk_server: false,
+            config_version: CURRENT_CONFIG_VERSION,
         }
     }
 }
@@ -834,6 +1177,7 @@ impl HaloConfig {
     pub fn reset_device_defaults(&mut self, key: &str) {
         self.mappings.remove(key);
         self.device_overrides.remove(key);
+        self.color_calibrations.remove(key);
     }
 
     pub fn reset_all_defaults(&mut self, rerun_setup: bool) {
@@ -951,6 +1295,7 @@ mod tests {
             category: Default::default(),
             auto_classified: false,
             hidden: false,
+            locked: false,
             physical_positions: vec![],
             template: DeviceTemplate::MirroredFanHub,
             led_count: 8,
@@ -1062,5 +1407,24 @@ enabled=true
         assert!(raw_min.contains("brightness_override"));
         assert!(!raw_min.contains("effect_override"));
         assert!(!raw_min.contains("color_override"));
+    }
+
+    #[test]
+    fn color_calibration_scales_channels_and_round_trips() {
+        let cal = ColorCalibration {
+            r: 1.0,
+            g: 0.9,
+            b: 0.5,
+        };
+        assert!(!cal.is_identity());
+        assert!(ColorCalibration::default().is_identity());
+        let purple = Color::new(180, 40, 240);
+        assert_eq!(cal.apply(purple), Color::new(180, 36, 120));
+
+        let mut cfg = HaloConfig::default();
+        cfg.color_calibrations.insert("fan::0".into(), cal);
+        let raw = cfg.to_toml_string().expect("serialize");
+        let back = HaloConfig::from_toml_str(&raw).expect("deserialize");
+        assert_eq!(back.color_calibrations.get("fan::0"), Some(&cal));
     }
 }

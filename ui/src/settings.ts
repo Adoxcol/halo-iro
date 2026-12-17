@@ -1,4 +1,14 @@
-import type { ChannelMapping, ConflictItem, EffectKind, DeviceSyncMode } from './types';
+import type {
+  AmbientPictureMode,
+  ChannelMapping,
+  ColorCalibration,
+  ConflictItem,
+  CustomAnimationMode,
+  CustomCycleMotion,
+  EffectKind,
+  DeviceSyncMode,
+  NetworkLightTarget,
+} from './types';
 
 export type StoredMapping = Omit<ChannelMapping, 'hardware_label' | 'bus' | 'requires_pawnio' | 'needs_mapping'> & {
   scale: number;
@@ -7,21 +17,45 @@ export type StoredMapping = Omit<ChannelMapping, 'hardware_label' | 'bus' | 'req
 
 export type Color = { r: number; g: number; b: number };
 export type Effect =
-  | {kind:'music'; sensitivity:number; mode:'spectrum'|'bass_pulse';color_style:'rainbow'|'primary_secondary'}
-  | { kind: 'custom_leds'; per_led_colors: Color[] }
-  | { kind: 'rainbow_cycle'; speed:number }
-  | { kind: 'pastel_diffusion'; speed: number; brightness: number }
-  | { kind: 'spectrum_wave'; density:number;reverse:boolean; speed: number; angle_deg: number; saturation: number; brightness: number }
+  | {kind:'music'; palette?: Color[]; sensitivity:number; mode:'spectrum'|'bass_pulse';color_style:'rainbow'|'primary_secondary'}
+  | {
+      kind: 'custom_leds';
+      per_led_colors: Color[];
+      animation?: CustomAnimationMode;
+      motion?: CustomCycleMotion;
+      speed?: number;
+      sensitivity?: number;
+    }
+  | { kind: 'halo_iro'; speed: number; brightness: number; density?: number; angle_deg?: number ; palette?: Color[] }
+  | { kind: 'halo_iro_v2'; speed: number; brightness: number; density?: number; angle_deg?: number ; palette?: Color[] }
+  | { kind: 'rainbow_cycle'; speed:number ; palette?: Color[] }
+  | { kind: 'pastel_diffusion'; speed: number; brightness: number ; palette?: Color[] }
+  | { kind: 'spectrum_wave'; density:number;reverse:boolean; speed: number; angle_deg: number; saturation: number; brightness: number ; palette?: Color[] }
   | { kind: 'static_color'; color: Color; brightness: number }
   | { kind: 'breathing_halo'; dual_color:boolean; primary: Color; secondary: Color; speed: number; brightness: number }
   | { kind: 'solid_color' }
-  | { kind: 'aurora_drift'; speed: number }
-  | { kind: 'warm_candle'; speed: number }
-  | { kind: 'ambient_screen'; speed: number; brightness: number };
+  | { kind: 'aurora_drift'; palette?: Color[]; speed: number }
+  | { kind: 'warm_candle'; speed: number ; palette?: Color[] }
+  | { kind: 'starlight'; palette?: Color[]; speed: number; density: number; brightness: number }
+  | { kind: 'color_shift'; palette?: Color[]; speed: number; brightness: number }
+  | { kind: 'ambient_screen'; palette?: Color[]; speed: number; brightness: number; picture_mode?: AmbientPictureMode }
+  | { kind: 'neon_shift'; speed: number; brightness: number; palette?: Color[] }
+  | { kind: 'plasma_flow'; speed: number; density: number; brightness: number ; palette?: Color[] }
+  | { kind: 'fire_ember'; speed: number; brightness: number ; palette?: Color[] }
+  | { kind: 'digital_rain'; speed: number; density: number; brightness: number ; palette?: Color[] };
 
 export const effects: Record<EffectKind, Effect> = {
   music:{kind:'music',sensitivity:1,mode:'spectrum',color_style:'rainbow'},
-  custom_leds: {kind:'custom_leds',per_led_colors:[]},
+  custom_leds: {
+    kind: 'custom_leds',
+    per_led_colors: [],
+    animation: 'static',
+    motion: 'auto',
+    speed: 1,
+    sensitivity: 1,
+  },
+  halo_iro: { kind: 'halo_iro', speed: 1.0, brightness: 0.95, density: 1.0, angle_deg: 0.0 },
+  halo_iro_v2: { kind: 'halo_iro_v2', speed: 1.0, brightness: 0.95, density: 1.0, angle_deg: 0.0 },
   pastel_diffusion: { kind: 'pastel_diffusion', speed: 0.45, brightness: 0.9 },
   rainbow_cycle: {kind:'rainbow_cycle',speed:1},
   spectrum_wave: { kind: 'spectrum_wave', speed:1, density:1,reverse:false, angle_deg: 0, saturation:1, brightness:1 },
@@ -30,7 +64,13 @@ export const effects: Record<EffectKind, Effect> = {
   solid_color: { kind: 'solid_color' },
   aurora_drift: { kind: 'aurora_drift', speed: 0.5 },
   warm_candle: { kind: 'warm_candle', speed: 0.35 },
-  ambient_screen: { kind: 'ambient_screen', speed: 0.6, brightness: 0.9 },
+  starlight: { kind: 'starlight', speed: 0.7, density: 1, brightness: 0.95 },
+  color_shift: { kind: 'color_shift', speed: 0.6, brightness: 0.95 },
+  ambient_screen: { kind: 'ambient_screen', speed: 0.6, brightness: 0.9, picture_mode: 'standard' },
+  neon_shift: { kind: 'neon_shift', speed: 0.85, brightness: 0.95 },
+  plasma_flow: { kind: 'plasma_flow', speed: 0.8, density: 1.0, brightness: 0.95 },
+  fire_ember: { kind: 'fire_ember', speed: 0.9, brightness: 0.95 },
+  digital_rain: { kind: 'digital_rain', speed: 0.9, density: 1.0, brightness: 0.95 },
 };
 
 export interface SceneProfile {
@@ -43,6 +83,8 @@ export interface SceneProfile {
 }
 
 export interface HaloConfig {
+  auto_updates: boolean;
+  beta_updates: boolean;
   experimental_devices:boolean;
   room:import('./room').RoomConfig;
   onboarding_completed: boolean;
@@ -54,6 +96,7 @@ export interface HaloConfig {
     brightness_override?: number;
     effect_override?: Effect;
   }>;
+  color_calibrations?: Record<string, ColorCalibration>;
   active_effect: Effect;
   mappings: Record<string, StoredMapping>;
   pawnio_opt_in: boolean;
@@ -66,6 +109,8 @@ export interface HaloConfig {
   secondary_color?: Color;
   active_profile?: string;
   profiles?: SceneProfile[];
+  openrgb_sdk_server?: boolean;
+  network_devices?: NetworkLightTarget[];
 }
 
 export interface DetectedConflict {

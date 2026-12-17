@@ -1,5 +1,5 @@
 import React,{useLayoutEffect,useRef,useState} from 'react';
-import {ArrowUpRight,Check,EyeOff,Maximize2,PenLine,RotateCcw,ScanLine,X} from 'lucide-react';
+import {ArrowUpRight,Check,EyeOff,Lock,Maximize2,PenLine,RotateCcw,ScanLine,Unlock,X} from 'lucide-react';
 import {DeviceIcon,Fields,categories,effectLabels,keyOf,label,type Props} from './DevicePanel';
 import type {ChannelMapping as Channel} from '../types';
 import {effects} from '../settings';
@@ -32,18 +32,20 @@ export function CardMenu({p,d,close,x,y,open,reset}:Actions&{x:number;y:number;o
     };
   },[x,y]);
   const run=(action:()=>void)=>()=>{close();action()};
+  const locked=!!d.locked;
   return <div ref={ref} className="hi-context" role="group" aria-label={label(d)+' actions'} onContextMenu={e=>e.preventDefault()}>
     <strong className="truncate">{label(d)}</strong>
     <button onClick={()=>open(false)}><Maximize2/>Open Device Studio<ArrowUpRight className="ml-auto"/></button>
     <button onClick={run(()=>p.identify(d))}><ScanLine/>Identify (Pulse)</button>
-    <button onClick={()=>open(true)}><PenLine/>Rename Device</button>
+    <button aria-pressed={locked} onClick={run(()=>p.lock(d,!locked))}>{locked?<Unlock/>:<Lock/>}{locked?'Unlock Device':'Lock Device'}</button>
+    <button disabled={locked} onClick={()=>open(true)}><PenLine/>Rename Device</button>
     <hr/>
-    <button aria-pressed={mode==='full_dynamic'} onClick={run(()=>p.mode(d,'full_dynamic'))}>
+    <button disabled={locked} aria-pressed={mode==='full_dynamic'} onClick={run(()=>p.mode(d,'full_dynamic'))}>
       <Check style={{opacity:mode==='full_dynamic'?1:0}}/>Full Animation</button>
-    <button aria-pressed={mode==='static_only'} onClick={run(()=>p.mode(d,'static_only'))}>
+    <button disabled={locked} aria-pressed={mode==='static_only'} onClick={run(()=>p.mode(d,'static_only'))}>
       <Check style={{opacity:mode==='static_only'?1:0}}/>Static Only (Anti-Flicker)</button>
     <label>Override effect
-      <select value={ov?.color_override?'color':ov?.effect_override?.kind??''}
+      <select disabled={locked} value={ov?.color_override?'color':ov?.effect_override?.kind??''}
         onChange={e=>{const k=e.target.value;close();p.override(d,{color_override:null,effect_override:k?effects[k as keyof typeof effects]:null})}}>
         <option value="">Follow scene</option>
         {ov?.color_override&&<option value="color" disabled>Custom color</option>}
@@ -51,9 +53,9 @@ export function CardMenu({p,d,close,x,y,open,reset}:Actions&{x:number;y:number;o
       </select>
     </label>
     <hr/>
-    <button onClick={run(reset)}><RotateCcw/>Reset Position &amp; Scale</button>
-    <button onClick={run(()=>p.resetDefaults(d))}><RotateCcw/>Reset device to defaults</button>
-    <button onClick={run(()=>p.hide(d))}><EyeOff/>Hide Device</button>
+    <button disabled={locked} onClick={run(reset)}><RotateCcw/>Reset Position &amp; Scale</button>
+    <button disabled={locked} onClick={run(()=>p.resetDefaults(d))}><RotateCcw/>Reset device to defaults</button>
+    <button disabled={locked} onClick={run(()=>p.hide(d))}><EyeOff/>Hide Device</button>
   </div>
 }
 
@@ -64,9 +66,9 @@ export function DeviceStudio({p,d,close,rename,children,error}:Actions&{rename:b
   const timeout=useRef<number>();
   useLayoutEffect(()=>{
     const el=dialog.current!;
-    el.showModal();
+    if(!el.open)el.showModal();
     if(rename)el.querySelector<HTMLInputElement>('input[type=text]')?.select();
-    return ()=>{clearTimeout(timeout.current);el.close()};
+    return ()=>{clearTimeout(timeout.current);if(el.open)el.close()};
   },[rename]);
   function dismiss(){
     (document.activeElement as HTMLElement|null)?.blur();
@@ -89,14 +91,17 @@ export function DeviceStudio({p,d,close,rename,children,error}:Actions&{rename:b
       onClick={e=>{if(e.target===e.currentTarget)dismiss()}}>
     <div className="hi-studio-body">
       <header className="flex items-center justify-between gap-4">
-        <div className="min-w-0"><span className="text-xs tracking-widest uppercase opacity-60">Device Studio</span>
-          <h2 className="text-2xl font-display truncate" id="studio-name">{label(d)}</h2></div>
-        <button className="hi-action" onClick={dismiss} aria-label="Close Device Studio"><X size={18}/> Close</button>
+        <div className="min-w-0"><span className="text-xs tracking-widest uppercase opacity-65">Device Studio</span>
+          <h2 className="hi-title truncate" id="studio-name">{label(d)}</h2></div>
+        <div className="flex items-center gap-2.5">
+          <button className="hi-action" aria-pressed={!!d.locked} onClick={()=>p.lock(d,!d.locked)}>{d.locked?<Lock size={16} strokeWidth={1.5}/>:<Unlock size={16} strokeWidth={1.5}/>}{d.locked?'Unlock':'Lock'}</button>
+          <button className="hi-action" onClick={dismiss} aria-label="Close Device Studio"><X size={18} strokeWidth={1.5}/> Close</button>
+        </div>
       </header>
       <div className="hi-studio-grid">
         <section>
           <div className="flex items-center gap-2 text-sm"><DeviceIcon device={d}/>{categories[d.category??'other'][0]} · {d.led_count===1?'Single zone':d.led_count+' LEDs'}
-            <span className="hi-badge ml-auto">{calibrating?'Calibration':pulse?'Identifying':(d.sync_mode??d.default_sync_mode)==='static_only'?'Static Only':'Live preview'}</span></div>
+            <span className="hi-badge ml-auto">{d.locked?'Locked':calibrating?'Calibration':pulse?'Identifying':(d.sync_mode??d.default_sync_mode)==='static_only'?'Static Only':'Live preview'}</span></div>
           <div className="hi-paint" onPointerDownCapture={()=>{if(pulse||calibrating)identify()}}>
             {children}
           </div>

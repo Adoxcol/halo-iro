@@ -80,7 +80,7 @@ fn main() {
         if pawnio.driver_installed {
             "YES"
         } else {
-            "NO (optional — user opt-in)"
+            "NO (optional - user opt-in)"
         }
     );
     println!("  - Install command : {}", pawnio.winget_command);
@@ -94,7 +94,7 @@ fn main() {
     } else {
         for c in &conflicts {
             println!(
-                "  - [!] {} (process: {}, pids: {:?}) — {}",
+                "  - [!] {} (process: {}, pids: {:?}) - {}",
                 c.rule.display_name, c.matched_process, c.running_pids, c.rule.note
             );
         }

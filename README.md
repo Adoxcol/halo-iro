@@ -1,73 +1,114 @@
 <p align="center">
-  <img src="docs/assets/readme-hero.png" alt="halo-iro v0.5 beta" width="760" />
+  <img src="docs/assets/halo-iro.svg" alt="halo-iro" width="820" />
+</p>
+<p align="center">
+  <a href="https://github.com/fahim-dskun/halo-iro/releases"><img alt="Download for Windows" src="https://img.shields.io/badge/Download-Windows_x64-346358?style=flat-square" /></a>
+  <a href="https://github.com/fahim-dskun/halo-iro/releases/tag/v1.0.0"><img alt="Release v1.0" src="https://img.shields.io/badge/Release-v1.0-795D81?style=flat-square" /></a>
+  <a href="LICENSE"><img alt="License GPLv3" src="https://img.shields.io/badge/License-GPLv3-945B44?style=flat-square" /></a>
+  <img alt="Platform Windows" src="https://img.shields.io/badge/Platform-Windows-38567D?style=flat-square" />
 </p>
 
-# halo-iro v0.5 beta
+# halo-iro v1.0
 
-halo-iro is a free, open-source lighting controller for Windows. Arrange a keyboard, fans, memory and room lights in one scene, or give each device its own colors. Close the window and the background app keeps the lights running.
+halo-iro controls RGB lighting on Windows. You can run one wave across a keyboard, a row of fans and a strip behind your desk, then leave the keyboard a steady white for typing. The background app keeps the lights running when you close the window.
+
+[Getting started](#getting-started) · [Hardware](#hardware) · [Updates](#updates) · [Build on Windows](#build-on-windows) · [Report a problem](#report-a-problem)
+
+![Home with device brightness controls, pinned presets and an editable palette](docs/screenshots/home.png)
+
+The screenshots use the app's sample devices. Your list depends on the controllers Windows can see.
 
 ## Getting started
 
-Download the [Windows x64 beta](https://github.com/fahim-dskun/halo-iro/releases/tag/v0.5). For the portable version, extract the entire ZIP and run **halo-iro.exe**. Keep **halo-iro-daemon.exe** beside it. This beta is unsigned, so Windows may show a SmartScreen warning.
+1. Download **halo-iro-win-Setup.exe** from [GitHub Releases](https://github.com/fahim-dskun/halo-iro/releases). For a portable copy, extract the entire ZIP and run **halo-iro.exe**. Keep **halo-iro-daemon.exe** beside it. The Windows binaries are unsigned.
+2. In **Settings**, open **Guided Device Setup**. Select a channel to light it cyan. Give it a name, choose its shape and hide any unused headers.
+3. Set the LED count so the last LED on a strip lights up red. If three fans share a mirrored hub, count the LEDs on one fan. The hub sends the same signal to all three.
+4. Pick a preset on **Home**. Use the brightness control on a device card to dim just that device. Lock it to keep it out of accidental edits.
 
-1. Open **Guided Device Setup** in **Settings**. Select a channel to light it cyan, then name it and choose a device shape. Hide any unused headers.
-2. For an addressable strip, adjust **LED count** until the last LED is red. For a mirrored fan hub, count one fan. **Auto** restores the recommended count.
-3. Pick a preset on **Home**. Collapse sections you rarely use, pin favorites and save your current colors and effect as a profile.
+## Scenes and presets
 
-RAM lighting is optional. It uses [PawnIO](https://github.com/namazso/PawnIO) on supported systems. You can skip it during setup and enable it later under **Settings**. Smart Conflict Guard is there too. It flags other apps that may be controlling the same lights.
+On **Home**, pin the presets you use most and collapse sections you rarely open. Right-click a preset to customize its palette, share it or restore a factory preset. Click a swatch to change a color while the animation keeps playing.
 
-## What's new in 0.5
+Try **Music** with Spectrum or Bass Pulse for audio from Windows playback. **Screen Glow** follows your display and can tint the sampled colors. Other effects include Halo Iro, Halo Iro V2, RGB, Pastel Diffusion, Spectrum Wave, Neon Shift, Starlight, Plasma Flow, Fire Ember and Digital Rain. Save your own combinations as profiles.
 
-**2D Canvas** shows a live backdrop behind glowing device shapes. Drag, resize or rotate each device to match your desk. Use the grid to line things up, fit the whole scene in view or turn down the backdrop for a quieter preview.
+### 2D Canvas
 
-**Device Studio** opens when you double-click a device. Pick a brush color or enter a hex value, then paint individual LEDs. Drag a box to fill an area, mirror a stroke, sample a color or blend two colors along a strip. Undo and redo work across strokes and fills. Choose **Follow scene** to leave a painting behind and rejoin the current effect. The preview stays centered when you resize the window or switch display scales.
+Drag, resize and rotate devices to match their positions on your desk. Use the Casing and Peripherals tabs to work on a smaller group. Snap to the grid, fit the layout in view or unlock the bounds to pan freely. Adjust the backdrop separately from the brightness of your LEDs.
 
-**Music** responds to Windows playback. Choose Spectrum or Bass Pulse, adjust sensitivity and use a rainbow or two custom colors. Silence fades to a gentle pulse. **RGB** scrolls a full rainbow across the LEDs on each animated device. **Ambient Screen** follows the colors on your monitor.
+![2D Canvas in Forest Grove with a fan, graphics card and memory](docs/screenshots/canvas.png)
 
-**Bluetooth** lets you scan for room strips, name them and control several as a group. Sync a group with the PC or give it its own colors and schedule. **Hide** moves a strip to Hidden Devices in Settings. **Remove** disconnects it and forgets its settings and group memberships. It can appear in a later scan. If a strip is busy, close its phone app before connecting.
+### Device Studio
+
+Open a device from Home or double-click it on the canvas. Paint individual LEDs with a brush or a hex color. Box select fills a region, Mirror repeats a stroke and Gradient Fill blends two colors. Use the eyedropper to sample an LED. Undo and redo work across strokes and fills. **Follow scene** brings the device back into the current effect.
+
+![Painting a 12-LED case fan in Device Studio](docs/screenshots/studio.png)
+
+### Color Calibration
+
+If a strip looks pink when the rest of your setup looks white, select that strip and pick **Pure White**. Lower its red channel until the colors match. The correction applies to that device across presets and effects. Calibration also works with supported Bluetooth strips.
+
+![Color Calibration in Slate Dusk with reference colors and RGB adjustments](docs/screenshots/calibration.png)
+
+## Room lights and networking
+
+- **Bluetooth** scans for compatible Lotus Lantern, DuoCo and HappyLighting strips. Close the phone app if a strip is busy. Blink to identify it, test the protocol and check the color order. Group strips, set a daily schedule or sync them with the PC. Hide keeps your settings. Remove forgets the strip and its group memberships.
+- **Network lighting** supports WLED DRGB and WARLS, DDP, sACN/E1.31 and selected LAN devices from LIFX, WiZ, Govee, Yeelight, Elgato, Nanoleaf, Philips Hue and TP-Link Kasa. Some controllers require local control to be enabled or a pairing token.
+- The optional **OpenRGB SDK server** listens on `127.0.0.1:6742` for compatible apps on this PC. It's off by default.
 
 ## Hardware
 
-- The generic **QMK/VIA** driver works across keyboard models that expose Raw HID and VIA lighting controls. These boards start in **Static Only** with one color for the keyboard. If the keys stay dark, press the backlight toggle once.
-- The hardware catalog uses [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB) as a reference for device IDs and protocols. Support covers selected motherboard headers, graphics cards, DDR4 and DDR5 lighting, USB peripherals and Windows Dynamic Lighting devices. A matching ID alone doesn't guarantee that a controller can be driven. You can disable experimental devices in Settings.
-- Bluetooth support includes compatible Lotus Lantern, DuoCo and HappyLighting strips. Use **Blink / Test Protocol** for an unfamiliar strip, then calibrate its color order if red, green and blue appear swapped.
+| Device | What to expect |
+| --- | --- |
+| Motherboards, ARGB headers, fans, coolers and strips | The controller determines which zones you can address. Passive splitters mirror the signal. |
+| Graphics cards | Drivers cover selected NVIDIA and AMD boards, including partner designs from MSI, ASUS, Gigabyte, EVGA, Zotac, Palit and PNY. Support depends on the lighting controller and board revision. |
+| DDR4 and DDR5 memory | Supported modules use [PawnIO](https://github.com/namazso/PawnIO). RAM access is optional and requires administrator rights. You can enable it later in Settings. |
+| Keyboards, mice and other USB devices | Includes selected HID peripherals, compatible QMK/VIA keyboards and Windows Dynamic Lighting devices. Generic VIA boards start in Static Only. If the keys stay dark, try the backlight toggle. |
 
-Single-zone devices show one color. A mirrored hub repeats one pattern on every connected fan. Leave **Static Only** on for peripherals that flicker or save changes to onboard memory.
+A catalog match alone doesn't guarantee control. Single-zone hardware shows one color. Keep **Static Only** on for devices that flicker or write changes to onboard memory. Settings also lets you disable experimental devices.
 
-## Tray and shortcuts
+**Smart Conflict Guard** lists other RGB programs that might be using the same hardware. You can yield a USB device, ask the other program to close or ignore a match. See the [hardware notes](docs/HARDWARE_PLAYBOOK.md) for probe details and OpenRGB references. The daemon also reads device descriptors from `%APPDATA%\halo-iro\plugins`.
 
-Press **Ctrl+Alt+L** to toggle lighting or **Ctrl+Alt+P** to cycle profiles. You can schedule profile changes, dim idle lights and turn them off when Windows locks or sleeps.
+## Everyday controls
 
-Choosing **Quit** from the tray hands supported animations to the controller. The onboard effect may look a little different. You can switch off **Keep hardware animating on quit** in Settings.
+- **Appearance** has 14 themes, including Forest Grove, Retro CRT, Cotton Candy and Umber & Driftwood. UI sounds are optional.
+- Press **Ctrl+Alt+L** to toggle lighting or **Ctrl+Alt+P** to cycle profiles. You can start in the tray with Windows, schedule profile changes, dim idle lights and turn them off on lock or sleep.
+- **Quit** in the tray can hand animations to supported controllers. Switch off **Keep hardware animating on quit** if you prefer. The controller's built-in effect may look different.
+- **Settings > Import, export & backup** saves a full backup or just the categories you choose. Use a preset share link to send a single look. Full backups can contain network tokens. Review the [transfer guide](docs/preset-transfer.md) before sharing.
 
-## Help and feedback
+## Updates
 
-Visit [dskun.dev](https://dskun.dev) or [GitHub](https://github.com/fahim-dskun). For a missing device or incorrect color, include the model and what happened. **Copy Diagnostics** in About puts a report on your clipboard for you to review before sharing.
+The installer uses Velopack. **Auto updates** is on by default and runs while the window is closed or hidden in the tray. The app checks GitHub Releases, verifies the full package, stops the lighting daemon and restarts after installation. Your configuration lives in `%APPDATA%\halo-iro\config.toml`.
+
+Use **Settings > Updates > Check for updates** for a manual check. Stable releases are the default. Turn on **Opt-in for beta updates** to include GitHub prereleases. Portable users can check for a new version, quit from the tray and extract the new ZIP into a fresh folder.
+
+Private releases require repository access. For private builds, the updater can read a read-only GitHub token from the process environment variable `HALO_IRO_GITHUB_TOKEN`. Never put a token in a shared file or installer.
 
 ## Build on Windows
 
-Install stable Rust with the MSVC toolchain, Visual Studio Build Tools with Desktop development with C++ and the Windows SDK, Node.js 22.13 or newer with npm, and the WebView2 runtime. From the project root in PowerShell, run
+Install stable Rust for MSVC, the Visual Studio C++ build tools and Windows SDK, WebView2, and Node.js 22.13 or newer with npm. Run these commands from the repository root in PowerShell.
 
 ```powershell
-cargo fmt --all
 cargo fmt --check
-cargo test --workspace -- --test-threads=1
+cargo test --workspace
 cargo clippy --workspace --all-targets
-cargo build --release -p halo-iro-daemon
 Set-Location ui
 npm ci
 npm test
 npm run build
 Set-Location src-tauri
 cargo check
+cargo test --lib
 Set-Location ..
-npm run tauri build
+npm run tauri build -- --no-bundle
 Set-Location ..
-.\ui\src-tauri\target\release\halo-iro.exe
 ```
 
-For a portable build, use `npm run tauri build -- --no-bundle` in `ui`. Keep the two executables from `ui/src-tauri/target/release` together.
+The Tauri build stages the daemon alongside the app in `ui\src-tauri\target\release`. For release packaging, install the .NET 8 SDK, run `dotnet tool install --global vpk --version 1.2.161`, then run `.\tools\package-release.ps1`. See the [architecture notes](docs/ARCHITECTURE.md) for the process and update lifecycle.
 
-## License
+## Report a problem
 
-The project uses the [GNU General Public License v3.0 or later](LICENSE). The vendored Tauri single-instance plugin retains its MIT license.
+[Open an issue](https://github.com/fahim-dskun/halo-iro/issues) with your device model, the effect you tried and what happened. **About > Copy Diagnostics** copies a short report to the clipboard. Review it before posting.
+
+Created by [fahim-dskun](https://github.com/fahim-dskun) and [iimochiko](https://github.com/iimochiko). Visit [dskun.dev](https://dskun.dev).
+
+Released under the [GNU GPLv3 or later](LICENSE). The vendored Tauri single-instance plugin retains its MIT license.

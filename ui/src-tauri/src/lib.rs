@@ -1,9 +1,13 @@
 mod autostart;
+#[cfg(windows)]
+mod updates;
+static IPC: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+static UPDATING: AtomicBool = AtomicBool::new(false);
 
 use halo_core_types::ipc::{Reply, Request, Response, MAX_FRAME, PIPE};
 use serde_json::Value;
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 use tauri::{
@@ -20,9 +24,16 @@ async fn connect() -> Result<tokio::net::windows::named_pipe::NamedPipeClient, S
     static LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static DAEMON: tokio::sync::Mutex<Option<std::process::Child>> =
         tokio::sync::Mutex::const_new(None);
+    if let Ok(c) = ClientOptions::new()
+        .security_qos_flags(0x0010_0000)
+        .open(PIPE)
+    {
+        return Ok(c);
+    }
     let _lock = LAUNCH.lock().await;
     let mut spawned = false;
-    for _ in 0..150 {
+    // Expanded hardware probes can take longer on PCs with multiple USB/GPU devices.
+    for _ in 0..1200 {
         match ClientOptions::new()
             .security_qos_flags(0x0010_0000)
             .open(PIPE)
@@ -60,11 +71,13 @@ async fn connect() -> Result<tokio::net::windows::named_pipe::NamedPipeClient, S
                     *DAEMON.lock().await = Some(child);
                     spawned = true;
                 }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(e) if e.raw_os_error() == Some(231) => {}
+            Err(e) if e.raw_os_error() == Some(231) => {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
             Err(e) => return Err(e.to_string()),
         }
-        tokio::time::sleep(Duration::from_millis(60)).await;
     }
     Err("Lighting daemon did not become ready".into())
 }
@@ -72,16 +85,45 @@ async fn connect() -> Result<tokio::net::windows::named_pipe::NamedPipeClient, S
 async fn rpc(method: String, params: Value) -> Result<Value, String> {
     #[cfg(windows)]
     {
-        static ID: AtomicU64 = AtomicU64::new(1);
-        let id = ID.fetch_add(1, Ordering::Relaxed);
-        let mut pipe = connect().await?;
-        let request = Request::new(id, method, params);
-        let mut msg = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-        msg.push(b'\n');
-        if msg.len() as u64 > MAX_FRAME {
-            return Err("Request too large".into());
+        let _guard = IPC.read().await;
+        if UPDATING.load(Ordering::Acquire) {
+            return Err("Restarting for an update.".into());
         }
-        tokio::time::timeout(Duration::from_secs(20), async {
+        exchange(connect().await?, method, params).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (params, method);
+        Err("Windows required".into())
+    }
+}
+
+#[cfg(windows)]
+async fn exchange(
+    mut pipe: tokio::net::windows::named_pipe::NamedPipeClient,
+    method: String,
+    params: Value,
+) -> Result<Value, String> {
+    static ID: AtomicU64 = AtomicU64::new(1);
+    let id = ID.fetch_add(1, Ordering::Relaxed);
+    let request = Request::new(id, method.clone(), params);
+    let mut msg = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+    msg.push(b'\n');
+    if msg.len() as u64 > MAX_FRAME {
+        return Err("Request too large".into());
+    }
+    tokio::time::timeout(
+        Duration::from_secs(
+            if method == "rediscover_devices"
+                || method == "save_config"
+                || method == "import_settings"
+            {
+                90
+            } else {
+                20
+            },
+        ),
+        async {
             pipe.write_all(&msg).await.map_err(|e| e.to_string())?;
             let mut line = Vec::new();
             BufReader::new(pipe.take(MAX_FRAME + 1))
@@ -99,18 +141,66 @@ async fn rpc(method: String, params: Value) -> Result<Value, String> {
                 Reply::Result(v) => Ok(v),
                 Reply::Error { message, .. } => Err(message),
             }
-        })
-        .await
-        .map_err(|_| "Lighting daemon timed out".to_string())?
-    }
-    #[cfg(not(windows))]
+        },
+    )
+    .await
+    .map_err(|_| "Lighting daemon timed out".to_string())?
+}
+
+/// Save a transfer document to the user's Downloads without overwriting files.
+#[tauri::command]
+fn save_transfer_file(
+    app: tauri::AppHandle,
+    file_name: String,
+    content: String,
+) -> Result<String, String> {
+    use std::io::Write;
+    if file_name.len() > 200
+        || !file_name.ends_with(".json")
+        || !file_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+        || file_name.starts_with('.')
+        || content.len() > 16 * 1024 * 1024
     {
-        let _ = (params, method);
-        Err("Windows required".into())
+        return Err("Invalid transfer file".into());
     }
+    let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stem = file_name.trim_end_matches(".json");
+    for n in 0..1000 {
+        let path = dir.join(if n == 0 {
+            file_name.clone()
+        } else {
+            format!("{stem} ({n}).json")
+        });
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes())
+                    .map_err(|e| e.to_string())?;
+                file.sync_all().map_err(|e| e.to_string())?;
+                return Ok(path.to_string_lossy().into_owned());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("Too many exports with the same name".into())
+}
+
+static SKIP_LAUNCH_INTRO: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+fn should_skip_launch_intro() -> bool {
+    SKIP_LAUNCH_INTRO.load(Ordering::Relaxed)
 }
 
 fn open(app: &tauri::AppHandle) {
+    SKIP_LAUNCH_INTRO.store(true, Ordering::Relaxed);
     let window = app.get_webview_window("main").or_else(|| {
         let config = app.config().app.windows.first()?;
         tauri::WebviewWindowBuilder::from_config(app, config)
@@ -239,6 +329,7 @@ async fn refresh_tray_menu(app: tauri::AppHandle) {
 fn open_about_link(link: &str) -> Result<(), String> {
     let url = match link {
         "home" => "https://dskun.dev",
+        "mochi" => "https://github.com/iimochiko",
         "github" => "https://github.com/fahim-dskun",
         _ => return Err("Unknown link".into()),
     };
@@ -272,7 +363,11 @@ async fn restart_admin(app: tauri::AppHandle) -> Result<bool, String> {
     #[cfg(windows)]
     if !is_admin() && halo_bus_lamparray::launch::request_admin().map_err(|e| e.to_string())? {
         // Child waits for this instance to release the tray and single-instance mutex.
-        let _ = tokio::time::timeout(Duration::from_secs(2), rpc("reload_daemon".into(), Value::Null)).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            rpc("reload_daemon".into(), Value::Null),
+        )
+        .await;
         app.exit(0);
         return Ok(true);
     }
@@ -307,6 +402,18 @@ fn hand_off_launch() -> bool {
 }
 
 pub fn run() {
+    // Velopack fast hooks must exit before elevation, WebView, or IPC startup.
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some(
+            "--veloapp-install"
+                | "--veloapp-obsolete"
+                | "--veloapp-updated"
+                | "--veloapp-uninstall"
+        )
+    ) {
+        return;
+    }
     #[cfg(windows)]
     if hand_off_launch() {
         return;
@@ -341,6 +448,7 @@ pub fn run() {
             // `--minimized` (used by the Start-with-Windows registry entry):
             // start hidden in the tray without blocking daemon startup.
             if std::env::args().any(|arg| arg == "--minimized") {
+                SKIP_LAUNCH_INTRO.store(true, Ordering::Relaxed);
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
@@ -402,6 +510,8 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
+            #[cfg(windows)]
+            updates::schedule(app.handle().clone());
             // Populate the Profiles submenu once the daemon answers.
             tauri::async_runtime::spawn(refresh_tray_menu(app.handle().clone()));
             Ok(())
@@ -421,11 +531,15 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(windows)]
+            updates::check_updates,
+            save_transfer_file,
             rpc,
             is_admin,
             restart_admin,
             refresh_tray,
             open_about_link,
+            should_skip_launch_intro,
             autostart::get_autostart,
             autostart::set_autostart
         ])

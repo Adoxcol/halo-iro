@@ -26,7 +26,7 @@ export function calibration(observed:string){
   return orders.find(o=>o===observed)
 }
 export const clock=(m:number)=>[Math.floor(m/60),m%60].map(v=>String(v).padStart(2,'0')).join(':')
-export const hex=(c:RGB)=>'#'+[c.r,c.g,c.b].map(n=>n.toString(16).padStart(2,'0')).join('')
+export const hex=(c?:RGB)=>'#'+[c?.r??0,c?.g??0,c?.b??0].map(n=>Math.max(0,Math.min(255,Math.round(n||0))).toString(16).padStart(2,'0')).join('')
 export const rgb=(h:string)=>({r:parseInt(h.slice(1,3),16),g:parseInt(h.slice(3,5),16),b:parseInt(h.slice(5),16)})
 export function wheel(x:number,y:number):RGB{
   const h=(Math.atan2(x,-y)*3/Math.PI+6)%6,s=Math.min(1,Math.hypot(x,y))

@@ -38,65 +38,64 @@ export const IdentifyWizardModal: React.FC<Props> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-sm p-4">
-      <div className="frosted-panel w-full max-w-2xl rounded-xl border border-white/70 dark:border-dark-outline-variant/60 p-6 space-y-5">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+      <div className="hi-dialog w-full max-w-2xl space-y-5">
         <div className="flex items-start justify-between">
           <div className="space-y-1">
-            <div className="inline-flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-light-primary dark:text-dark-primary">
-              <Sparkles className="w-3.5 h-3.5" />
+            <div className="inline-flex items-center gap-2 text-xs font-mono uppercase tracking-wider opacity-75">
+              <Sparkles className="w-4 h-4" strokeWidth={1.5} />
               Signal Identify &amp; Template Wizard
             </div>
-            <h2 className="font-display text-2xl font-light text-light-on-surface dark:text-dark-on-surface">
+            <h2 className="hi-title">
               Which component is lit cyan?
             </h2>
-            <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono">
+            <p className="hi-note font-mono">
               Channel: {target.hardware_label} · Bus: {target.bus}
             </p>
           </div>
           <button
+            aria-label="Close wizard"
             onClick={() => {
               onCalibratePreview(null);
               onClose();
             }}
-            className="p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+            className="hi-action"
           >
-            <X className="w-4 h-4" />
+            <X className="w-4 h-4" strokeWidth={1.5} />
           </button>
         </div>
 
         {/* Nickname */}
         <div className="space-y-1.5">
-          <label className="text-xs font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant">
+          <label className="text-sm font-medium block">
             Custom Nickname
           </label>
           <input
             value={nickname}
             onChange={(e) => setNickname(e.target.value)}
             placeholder="For example, Front fans"
-            className="w-full rounded-lg border border-light-outline-variant/60 dark:border-dark-outline-variant bg-white/70 dark:bg-dark-surface-container px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-light-primary/40"
+            className="w-full rounded-lg border border-current/20 bg-transparent px-3.5 py-2 text-base"
           />
         </div>
 
         {/* Template Picker */}
         <div className="space-y-2">
-          <label className="text-xs font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant">
+          <label className="text-sm font-medium block">
             Select Hardware Template
           </label>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             {TEMPLATES.map((item) => {
               const active = template === item.id;
               return (
                 <button
                   key={item.id}
+                  type="button"
+                  aria-pressed={active}
                   onClick={() => setTemplate(item.id)}
-                  className={`text-left rounded-lg p-2.5 border transition ${
-                    active
-                      ? 'border-light-primary bg-misty-lavender/70 dark:bg-dark-primary/20 dark:border-dark-primary'
-                      : 'border-light-outline-variant/40 dark:border-dark-outline-variant/50 hover:bg-white/50 dark:hover:bg-white/5'
-                  }`}
+                  className="hi-option flex-col items-start gap-0.5 p-3"
                 >
-                  <div className="text-xs font-medium">{item.label}</div>
-                  <div className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant line-clamp-1">
+                  <div className="text-sm font-medium">{item.label}</div>
+                  <div className="text-xs opacity-75 line-clamp-1">
                     {item.desc}
                   </div>
                 </button>
@@ -106,13 +105,13 @@ export const IdentifyWizardModal: React.FC<Props> = ({
         </div>
 
         {/* Live LED-Count Calibrator */}
-        <div className="rounded-lg bg-light-surface-container-low/80 dark:bg-dark-surface-container p-4 space-y-3 border border-light-outline-variant/30 dark:border-dark-outline-variant/40">
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium">
-              <SlidersHorizontal className="w-3.5 h-3.5" />
+        <div className="rounded-xl border border-current/15 p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2 text-sm font-medium">
+              <SlidersHorizontal className="w-4 h-4" strokeWidth={1.5} />
               Live LED-Count Calibrator (Stop when last LED turns red)
             </span>
-            <span className="font-mono text-xs px-2 py-0.5 rounded bg-white/80 dark:bg-dark-surface-container-high">
+            <span className="hi-badge font-mono">
               {ledCount} LEDs
             </span>
           </div>
@@ -123,7 +122,7 @@ export const IdentifyWizardModal: React.FC<Props> = ({
             disabled={target.resizable === false}
             value={ledCount}
             onChange={(e) => handleLedChange(Number(e.target.value))}
-            className="w-full accent-light-primary"
+            className="w-full"
           />
           <div className="flex items-center gap-1 flex-wrap">
             {Array.from({ length: Math.min(ledCount, 30) }).map((_, i) => (
@@ -137,12 +136,12 @@ export const IdentifyWizardModal: React.FC<Props> = ({
               />
             ))}
             {ledCount > 30 && (
-              <span className="text-[11px] font-mono opacity-70">+{ledCount - 30} more</span>
+              <span className="text-xs font-mono opacity-75">+{ledCount - 30} more</span>
             )}
           </div>
 
           {template === 'mirrored_fan_hub' && (
-            <div className="pt-2 flex items-center justify-between text-xs">
+            <div className="pt-2 flex items-center justify-between text-sm">
               <span>Number of fans mirrored on this passive hub:</span>
               <input
                 type="number"
@@ -150,19 +149,19 @@ export const IdentifyWizardModal: React.FC<Props> = ({
                 max={12}
                 value={mirroredCopies}
                 onChange={(e) => setMirroredCopies(Math.max(1, Number(e.target.value)))}
-                className="w-16 rounded border border-light-outline-variant/60 dark:border-dark-outline-variant bg-white/80 dark:bg-dark-surface-container-high px-2 py-1 text-center font-mono"
+                className="w-16 rounded border border-current/25 bg-transparent px-2 py-1 text-center font-mono"
               />
             </div>
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2 pt-1">
+        <div className="flex items-center justify-end gap-2.5 pt-1">
           <button
             onClick={() => {
               onCalibratePreview(null);
               onClose();
             }}
-            className="px-4 py-2 rounded-lg text-xs font-medium hover:bg-black/5 dark:hover:bg-white/10"
+            className="hi-action"
           >
             Cancel
           </button>
@@ -178,9 +177,9 @@ export const IdentifyWizardModal: React.FC<Props> = ({
                 needs_mapping: false,
               });
             }}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium bg-light-primary text-white dark:bg-dark-primary dark:text-dark-on-primary shadow-sm"
+            className="hi-action hi-primary"
           >
-            <Check className="w-3.5 h-3.5" />
+            <Check className="w-4 h-4" strokeWidth={1.5} />
             Save to Canvas
           </button>
         </div>

@@ -77,14 +77,19 @@ pub fn start(
     std::thread::spawn(move || {
         let mut state = IdleState::Active;
         let mut last_applied = 1.0_f32;
+        let mut timeout = crate::commands::load_config()
+            .ok()
+            .and_then(|c| c.idle_timeout_minutes);
         while !stopping.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(500));
             if stopping.load(Ordering::Relaxed) {
                 break;
             }
-            let timeout = crate::commands::load_config()
-                .ok()
-                .and_then(|c| c.idle_timeout_minutes);
+            if let Ok(guard) = rig.try_lock() {
+                if let Ok(r) = guard.as_ref() {
+                    timeout = r.config.idle_timeout_minutes;
+                }
+            }
             let Some(idle) = idle_seconds() else { continue };
             state = advance(state, idle, timeout);
             let scale = match state {

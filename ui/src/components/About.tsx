@@ -4,7 +4,7 @@ import { ArrowUpRight, Copy } from 'lucide-react';
 import { HaloEmblem } from './HaloEmblem';
 import type { ChannelMapping, PawnIoStatus } from '../types';
 
-const links = {home:'https://dskun.dev',github:'https://github.com/fahim-dskun'} as const;
+const links = {home:'https://dskun.dev',github:'https://github.com/fahim-dskun',mochi:'https://github.com/iimochiko'} as const;
 type Report = {
   version:string;
   channels:ChannelMapping[];
@@ -12,6 +12,7 @@ type Report = {
   gpu_diagnostics:string[];
   ram_diagnostics:string[];
   pawnio:PawnIoStatus;
+  loaded_plugins?:{id:string;name:string;protocol:string}[];
 };
 
 export function About({desktop}:{desktop:boolean}) {
@@ -29,6 +30,7 @@ export function About({desktop}:{desktop:boolean}) {
         pawnio:report.pawnio.state,
         gpu:report.gpu_diagnostics,
         ram:report.ram_diagnostics,
+        plugins:report.loaded_plugins??[],
         error:report.lighting_error,
       };
       await navigator.clipboard.writeText(JSON.stringify(summary,null,2));
@@ -36,28 +38,28 @@ export function About({desktop}:{desktop:boolean}) {
     } catch (err) { setStatus('Could not copy diagnostics. '+String(err)); }
     finally { setCopying(false); }
   }
-  return <section className="frosted-panel rounded-xl max-w-2xl mx-auto p-7 space-y-6 text-sm leading-relaxed">
+  return <section className="frosted-panel hi-prose-card rounded-xl p-8 space-y-6 text-base leading-relaxed">
     <header className="flex gap-4 items-center">
-      <HaloEmblem size={50}/>
-      <div><h2 className="font-display text-2xl">halo-iro v0.5 (Beta)</h2>
-        <p className="hi-note">RGB lighting for Windows</p></div>
+      <HaloEmblem size={48}/>
+      <div><h1 className="hi-title">halo-iro v1.0</h1>
+        <p className="hi-note">Created by fahim-dskun and iimochiko</p></div>
     </header>
-    <p>Arrange your devices on the canvas the way they sit on your desk. Pick one scene for everything, or give individual devices their own colors. You can close the window and change scenes from the tray.</p>
+    <p>We built halo-iro so you can set up your PC and room lights in one place. Arrange your devices on the canvas, choose a scene, then close the window. The lights keep running, and you can switch profiles from the Windows tray.</p>
     <div className="hi-rule"/>
     <div className="space-y-3">
-      <h3 className="font-display text-lg">Found a bug or a missing device?</h3>
-      <p>If a device is missing or a color looks wrong in this beta, tell me which model you use, what you expected and what happened. You can include a short diagnostic report.</p>
-      <div className="flex flex-wrap gap-2">
-        {(['home','github'] as const).map(link=><a key={link} href={links[link]} className="hi-action"
+      <h2 className="hi-subhead font-display">Found a bug or a missing device?</h2>
+      <p>Tell us which model you use, what you expected and what happened. If the colors look wrong, it helps to know which color you picked and what you saw instead.</p>
+      <div className="flex flex-wrap gap-2.5">
+        {(['github','mochi','home'] as const).map(link=><a key={link} href={links[link]} className="hi-action"
           target="_blank" rel="noreferrer" onClick={e=>{
             if(!desktop)return;
             e.preventDefault();
             void invoke('open_about_link',{link}).catch(err=>setStatus(String(err)));
-          }}>{links[link].slice(8)} <ArrowUpRight size={14}/></a>)}
-        <button className="hi-action" disabled={!desktop||copying} onClick={()=>void copy()}><Copy size={14}/>Copy Diagnostics</button>
+          }}>{links[link].slice(8)} <ArrowUpRight size={15} strokeWidth={1.5}/></a>)}
+        <button className="hi-action" disabled={!desktop||copying} onClick={()=>void copy()}><Copy size={15} strokeWidth={1.5}/>Copy Diagnostics</button>
       </div>
       <p className="hi-note" role="status">{status|| (desktop?'Copies hardware details and errors to your clipboard. Nothing is sent automatically.':'Diagnostics are available in the desktop app.')}</p>
     </div>
-    <footer className="hi-note border-t pt-4">Released under the GNU GPLv3 or later. Built with AI assistance.</footer>
+    <footer className="hi-note border-t border-current/15 pt-4">Released under the GNU GPLv3 or later. We used AI to help write parts of the code.</footer>
   </section>
 }

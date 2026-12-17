@@ -1,11 +1,12 @@
 import React,{memo,useLayoutEffect,useMemo,useRef,useState} from 'react';
 import {Pipette,PaintBucket,Undo2,Redo2,Eraser,Brush,BoxSelect,FlipHorizontal2,Trash2} from 'lucide-react';
 import {sizePreview} from './previewSurface';
-import {sample,scale,type Globals} from '../effects';
+import {sample,sampleCustomLeds,scale,type Globals} from '../effects';
 import {black,fromHex,gradient,strokeHits,mirrorIndices,boxHits,toHex,type Point} from '../painting';
 import type {Color,Effect,HaloConfig} from '../settings';
 import type {ChannelMapping} from '../types';
 import {keyOf} from './DevicePanel';
+import {useAppearance} from '../appearance';
 
 export type Preview={bands?:number[];grid?:Color[]|null;offset:number;rate:number;scale:number;colors:Record<string,Color[]>};
 type Props={dev:ChannelMapping;scene:Effect;globals:Globals;enabled:boolean;large:boolean;
@@ -14,17 +15,22 @@ type Props={dev:ChannelMapping;scene:Effect;globals:Globals;enabled:boolean;larg
 const swatches=['#fff5df','#ff8193','#ffb675','#f4df68','#67deb3','#63cdff','#8798ff','#bf8cff','#ff90cb','#000000'];
 
 import {geometry,drawCase,drawLight,type Layout} from './hardware';
+import {getHardwarePalette} from '../themes';
 
-function fromOutput(c:Color, intensity:number):Color {
+function fromOutput(c:Color|undefined, intensity:number):Color {
+  if(!c||!Number.isFinite(intensity)||intensity<=0)return c??{r:0,g:0,b:0};
   const channel=(v:number)=>Math.min(255,Math.round(v/intensity));
   return {r:channel(c.r),g:channel(c.g),b:channel(c.b)};
 }
 
-export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,large,frames,override,paint}:Props){
+export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,large,frames,override,paint,onCanvasPalette}:Props & {onCanvasPalette?:boolean}){
+  const {theme}=useAppearance();
+  const palette=useMemo(()=>getHardwarePalette(onCanvasPalette ? 'dark' : theme),[theme,onCanvasPalette]);
   const stage=useRef<HTMLDivElement>(null);
   const canvas=useRef<HTMLCanvasElement>(null);
   const world=useMemo(()=>generateLedPositions(dev),[dev]);
   const key=keyOf(dev);
+  const locked=!!dev.locked;
   const fixed=(dev.sync_mode??dev.default_sync_mode)==='static_only';
   const spec=override?.effect_override??scene;
   const custom=spec.kind==='custom_leds'&&!override?.color_override;
@@ -48,6 +54,9 @@ export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,larg
   const caption=useRef<HTMLOutputElement>(null);
   const count=world.length;
 
+  const renderState=useRef({dev,enabled,globals,override,spec,fixed,custom,palette});
+  renderState.current={dev,enabled,globals,override,spec,fixed,custom,palette};
+
   useLayoutEffect(()=>{
     history.current=[];future.current=[];box.current=undefined;setRedoCount(0);setUndoCount(0);
     stroke.current=null;cursor.current=-1;
@@ -58,32 +67,42 @@ export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,larg
     if(!ctx)return;
     let raf=0,visible=true,width=0,height=0,dpr=1;
     let last:Preview|undefined;
-    const moving=enabled&&!fixed&&!override?.color_override&&!['solid_color','static_color','custom_leds'].includes(spec.kind);
-    const unit={...globals,speed:1};
+    let lastStateKey='';
     const draw=(now:number,force=false)=>{
       if(!width||!height)return;
+      const st=renderState.current;
+      const moving=st.enabled&&!st.fixed&&!st.override?.color_override&&(st.spec.kind==='custom_leds'?(st.spec.animation??'static')!=='static':!['solid_color','static_color'].includes(st.spec.kind));
       const live=frames.current;
       const sent=live.colors[key];
       const draft=stroke.current?.colors;
-      if(!force&&last===live&&(!moving||sent||draft))return;
+      const stateKey=`${st.enabled}|${st.fixed}|${st.custom}|${st.spec.kind}|${st.globals.brightness}`;
+      if(!force&&last===live&&stateKey===lastStateKey&&(!moving||sent||draft))return;
       last=live;
+      lastStateKey=stateKey;
+      const unit={...st.globals,speed:1};
       const t=now/1000*live.rate+live.offset;
-      const intensity=globals.brightness*(override?.brightness_override??1)*live.scale;
+      const intensity=st.globals.brightness*(st.override?.brightness_override??1)*live.scale;
       ctx.setTransform(dpr,0,0,dpr,0,0);
       ctx.clearRect(0,0,width,height);
-      const breath=spec.kind==='breathing_halo'?sample(0,0,spec,t,unit):null;
+      const breath=st.spec.kind==='breathing_halo'?sample(0,0,st.spec,t,unit):null;
+      const customFrame=st.spec.kind==='custom_leds'&&!draft&&!st.override?.color_override
+        ?sampleCustomLeds(st.dev,world,st.spec,t,unit,live.bands)
+        :null;
       const layout=hit.current;
-      drawCase(ctx,layout);
+      drawCase(ctx,layout,st.palette);
       for(let i=0;i<count;i++){
         const pt=world[i],index=i;
-        const color=draft?.[index]??override?.color_override??(spec.kind==='custom_leds'
-          ?spec.per_led_colors[index]??black
-          :fixed&&spec.kind!=='static_color'?globals.primary:breath??sample(spec.kind==='rainbow_cycle'&&count>1?i/count:pt.x,pt.y,spec,t,unit,live.bands,live.grid));
-        const c=(!draft&&!custom&&sent?.[index])||scale(color,intensity);
+        const basePainted=st.spec.kind==='custom_leds'?st.spec.per_led_colors[index]??black:null;
+        const color=draft?.[index]??st.override?.color_override??(st.spec.kind==='custom_leds'
+          ?customFrame?.[index]??basePainted??black
+          :st.fixed&&st.spec.kind!=='static_color'?('palette' in st.spec&&st.spec.palette?.[0]||st.globals.primary):breath??sample((st.spec.kind==='rainbow_cycle'||st.spec.kind==='halo_iro')&&count>1?i/count:pt.x,pt.y,st.spec,t,unit,live.bands,live.grid));
+        const c=(!draft&&!st.custom&&sent?.[index])||scale(color,intensity);
         // Keep brush colors unscaled so repeated edits never compound brightness.
-        if(large)raw.current[i]=!draft&&!fixed&&spec.kind==='ambient_screen'&&sent?.[index]&&intensity>0
-          ?fromOutput(sent[index],intensity):scale(color,1);
-        drawLight(ctx,layout,i,enabled?c:black,large&&cursor.current===i);
+        if(large)raw.current[i]=draft?.[index]??(st.spec.kind==='custom_leds'&&!st.override?.color_override
+          ?scale(basePainted??black,1)
+          :!st.fixed&&st.spec.kind==='ambient_screen'&&sent?.[index]&&intensity>0
+            ?fromOutput(sent[index],intensity):scale(color,1));
+        drawLight(ctx,layout,i,st.enabled?c:black,large&&cursor.current===i,st.palette);
       }
       if(box.current){
         const {a,b}=box.current;
@@ -108,7 +127,10 @@ export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,larg
     redraw.current=()=>draw(performance.now(),true);
     resize();observer.observe(host);visibility.observe(host);
     return ()=>{observer.disconnect();visibility.disconnect();cancelAnimationFrame(raf)};
-  },[world,count,dev,large,enabled,frames,globals,override,spec,key,fixed,custom]);
+  },[world,count,dev,large,frames,key]);
+  useLayoutEffect(()=>{
+    redraw.current();
+  },[enabled,globals,override,spec,fixed,custom,palette]);
 
   function remember(){
     future.current=[];setRedoCount(0);
@@ -178,18 +200,18 @@ export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,larg
   const surface=<canvas ref={canvas} className={large?'hi-large':undefined}
     aria-label={large?'Paint LEDs. Use arrow keys to select, then Space to paint.':'Live LED preview'}
     tabIndex={large?0:undefined}
-    onKeyDown={!large?undefined:e=>{
+    onKeyDown={!large||locked?undefined:e=>{
       if(e.ctrlKey&&['z','y'].includes(e.key.toLowerCase())){e.preventDefault();undo(e.shiftKey||e.key==='y');return}
       if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){
         e.preventDefault();
         highlight(cursor.current<0?0:(cursor.current+count+(['ArrowLeft','ArrowUp'].includes(e.key)?-1:1))%count);
       }else if(e.key===' '||e.key==='Enter'){
         e.preventDefault();const i=Math.max(0,cursor.current);highlight(i);
-        if(pick){ink(toHex(raw.current[i]))}
+        if(pick){ink(toHex(raw.current[i]??black))}
         else{const colors=raw.current.slice(0,count);for(const j of mirrored([i]))colors[j]=tool==='erase'?black:fromHex(brush);fill(colors)}
       }
     }}
-    onPointerDown={!large?undefined:e=>{
+    onPointerDown={!large||locked?undefined:e=>{
       if(!e.isPrimary||e.button!==0)return;
       const pt=pos(e);
       const i=at(pt);
@@ -215,33 +237,33 @@ export const LedPreview=memo(function LedPreview({dev,scene,globals,enabled,larg
     <div ref={stage} className="preview-surface paint-stage">{surface}</div>
     <div className="hi-paint-tools">
       <div className="hi-paint-row">
-        <label>Brush <input type="color" aria-label="Brush color" value={brush} onChange={e=>{ink(e.target.value)}}/></label>
-        <input className="hex" aria-label="Brush hex" maxLength={7} value={hex} onBlur={()=>setHex(brush)} onChange={e=>{
+        <label>Brush <input type="color" disabled={locked} aria-label="Brush color" value={brush} onChange={e=>{ink(e.target.value)}}/></label>
+        <input className="hex" disabled={locked} aria-label="Brush hex" maxLength={7} value={hex} onBlur={()=>setHex(brush)} onChange={e=>{
           const value=e.target.value;setHex(value);
           if(/^#?[0-9a-f]{6}$/i.test(value))ink('#'+value.replace('#','').toLowerCase());
         }}/>
-        {swatches.map(hex=><button key={hex} className="hi-swatch" style={{background:hex}} title={hex} aria-label={'Use '+hex}
+        {swatches.map(hex=><button key={hex} disabled={locked} className="hi-swatch" style={{background:hex}} title={hex} aria-label={'Use '+hex}
           aria-pressed={brush===hex} onClick={()=>{ink(hex)}}/>)}
       </div>
       <div className="hi-paint-row">
         {([['brush',Brush,'Brush'],['box',BoxSelect,'Box select'],['erase',Eraser,'Eraser'],['pick',Pipette,'Eyedropper']] as const).map(([k,Icon,name])=>
-          <button key={k} className="hi-action" aria-pressed={tool===k} onClick={()=>setTool(k)}><Icon/>{name}</button>)}
-        <button className="hi-action" aria-pressed={mirror} onClick={()=>setMirror(!mirror)}><FlipHorizontal2/>Mirror</button>
+          <button key={k} disabled={locked} className="hi-action" aria-pressed={tool===k} onClick={()=>setTool(k)}><Icon/>{name}</button>)}
+        <button disabled={locked} className="hi-action" aria-pressed={mirror} onClick={()=>setMirror(!mirror)}><FlipHorizontal2/>Mirror</button>
       </div>
       <div className="hi-paint-row">
-        <button className="hi-action" onClick={()=>fill(Array(count).fill(fromHex(brush)))}><PaintBucket/>Paint All</button>
+        <button disabled={locked} className="hi-action" onClick={()=>fill(Array(count).fill(fromHex(brush)))}><PaintBucket/>Paint All</button>
         <div className="hi-gradient">
-          <input type="color" value={end} title="Gradient end color" aria-label="Gradient end color" onChange={e=>setEnd(e.target.value)}/>
-          <button className="hi-action" title="Fill from the brush color to the end color in LED order"
+          <input type="color" disabled={locked} value={end} title="Gradient end color" aria-label="Gradient end color" onChange={e=>setEnd(e.target.value)}/>
+          <button disabled={locked} className="hi-action" title="Fill from the brush color to the end color in LED order"
             onClick={()=>fill(gradient(fromHex(brush),fromHex(end),count))}>
             <span style={{background:'linear-gradient(90deg,'+brush+','+end+')'}}/> Gradient Fill
           </button>
         </div>
-        <button className="hi-action" disabled={!undoCount} onClick={()=>undo()}><Undo2/>Undo</button>
-        <button className="hi-action" disabled={!redoCount} onClick={()=>undo(true)}><Redo2/>Redo</button>
-        <button className="hi-action" onClick={()=>fill(Array(count).fill(black))}><Trash2/>Clear</button>
+        <button className="hi-action" disabled={locked||!undoCount} onClick={()=>undo()}><Undo2/>Undo</button>
+        <button className="hi-action" disabled={locked||!redoCount} onClick={()=>undo(true)}><Redo2/>Redo</button>
+        <button disabled={locked} className="hi-action" onClick={()=>fill(Array(count).fill(black))}><Trash2/>Clear</button>
       </div>
-      <p className="hi-note">{tool==='box'?'Drag a box to paint the selected LEDs on release.':pick?'Choose an LED to sample its color.':'Click or drag to paint. '+(dev.is_webhid_peripheral?'This device updates when you release the brush.':'Changes apply automatically.')}</p>
+      <p className="hi-note">{locked?'Device is locked. Unlock it to paint or modify LEDs.':tool==='box'?'Drag a box to paint the selected LEDs on release.':pick?'Choose an LED to sample its color.':'Click or drag to paint. '+(dev.is_webhid_peripheral?'This device updates when you release the brush.':'Changes apply automatically.')}</p>
     </div>
   </>;
 });

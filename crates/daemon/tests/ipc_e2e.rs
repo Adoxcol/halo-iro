@@ -110,7 +110,56 @@ async fn named_pipe_ipc_end_to_end() {
     let config = rpc(&pipe, 1, "load_config", json!({})).await.unwrap();
     assert_eq!(config["target_fps"], 60);
     assert_eq!(config["pawnio_opt_in"], false);
-    assert_eq!(config["active_effect"]["kind"], "pastel_diffusion");
+    assert_eq!(config["active_effect"]["kind"], "halo_iro");
+
+    // Factory presets stay out of exports; calibration-only imports preserve the scene.
+    let exported = rpc(&pipe, 600, "export_settings", json!({})).await.unwrap();
+    assert_eq!(exported["profiles"], json!([]));
+    assert!(exported["settings"].get("profiles").is_none());
+    let imported = rpc(
+        &pipe,
+        601,
+        "import_settings",
+        json!({
+            "profiles": null, "settings": null, "replace": false,
+            "color_calibrations": {"ble::TRANSFER_TEST": {"r": 0.5, "g": 0.8, "b": 1.0}}
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(imported["active_effect"], config["active_effect"]);
+    assert_close_json(
+        &imported["color_calibrations"]["ble::TRANSFER_TEST"]["r"],
+        0.5,
+    );
+    let exported = rpc(&pipe, 602, "export_settings", json!({})).await.unwrap();
+    assert_close_json(
+        &exported["color_calibrations"]["ble::TRANSFER_TEST"]["r"],
+        0.5,
+    );
+    assert!(rpc(
+        &pipe,
+        603,
+        "import_settings",
+        json!({
+            "profiles": null, "settings": null, "replace": false,
+            "color_calibrations": {"ble::TRANSFER_TEST": {"r": 2.0, "g": 0.8, "b": 1.0}}
+        })
+    )
+    .await
+    .is_err());
+    // Clean the test calibration before continuing the hardware/room scenarios.
+    rpc(
+        &pipe,
+        604,
+        "import_settings",
+        json!({
+            "profiles": null, "settings": null, "replace": true,
+            "color_calibrations": {}
+        }),
+    )
+    .await
+    .unwrap();
 
     // Hidden strips retain their settings. Forgetting a strip also updates the persisted groups.
     let address = "AABBCCDDEE01";
@@ -356,7 +405,7 @@ async fn named_pipe_ipc_end_to_end() {
     let restored = &reset["mappings"][&id];
     assert_eq!(restored["nickname"], "E2E Drag Test");
     assert_eq!(restored["position"], target["position"]);
-    assert_close_json(&restored["scale"], 1.0);
+    assert_close_json(&restored["scale"], target["scale"].as_f64().unwrap());
     assert_close_json(&restored["rotation_deg"], 0.0);
 
     // -- identify & live LED-count calibration ----------------------------------
@@ -495,6 +544,137 @@ async fn named_pipe_ipc_end_to_end() {
         "unexpected error: {stale}"
     );
 
+    // -- per-device lock blocks mutations until unlocked -------------------------
+    let first_ch = rpc(&pipe, 18, "get_channels", json!({}))
+        .await
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .clone();
+    let lock_key = format!(
+        "{}::{}",
+        first_ch["device_id"].as_str().unwrap(),
+        first_ch["channel_index"].as_u64().unwrap()
+    );
+    let locked_cfg = rpc(
+        &pipe,
+        19,
+        "set_device_locked",
+        json!({"channel_id": &lock_key, "locked": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(locked_cfg["mappings"][&lock_key]["locked"], true);
+    assert!(rpc(
+        &pipe,
+        20,
+        "set_device_override",
+        json!({"key": &lock_key, "override": {"brightness_override": 0.25}}),
+    )
+    .await
+    .is_err());
+    let mut moved = first_ch.clone();
+    moved["locked"] = json!(true);
+    moved["position"] = json!({"x": 0.9, "y": 0.9});
+    assert!(rpc(
+        &pipe,
+        21,
+        "update_channel_mapping",
+        json!({"mapping": moved}),
+    )
+    .await
+    .is_err());
+    assert!(rpc(
+        &pipe,
+        22,
+        "set_device_hidden",
+        json!({"channel_id": &lock_key, "hidden": true}),
+    )
+    .await
+    .is_err());
+    assert!(rpc(
+        &pipe,
+        23,
+        "reset_device_layout",
+        json!({"channel_id": &lock_key}),
+    )
+    .await
+    .is_err());
+    assert!(rpc(
+        &pipe,
+        24,
+        "reset_device_defaults",
+        json!({"channel_id": &lock_key}),
+    )
+    .await
+    .is_err());
+    let unlocked_cfg = rpc(
+        &pipe,
+        25,
+        "set_device_locked",
+        json!({"channel_id": &lock_key, "locked": false}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unlocked_cfg["mappings"][&lock_key]["locked"], false);
+    rpc(
+        &pipe,
+        26,
+        "set_device_override",
+        json!({"key": &lock_key, "override": {"brightness_override": 0.5}}),
+    )
+    .await
+    .unwrap();
+    rpc(
+        &pipe,
+        27,
+        "reset_device_defaults",
+        json!({"channel_id": &lock_key}),
+    )
+    .await
+    .unwrap();
+
+    // Editing a custom scene must preserve all stops and never reassign its
+    // identity to another preset when the edited one is removed.
+    let profile = json!({
+        "name": "Palette round trip",
+        "effect": {"kind":"neon_shift","speed":0.85,"brightness":0.95,
+            "palette":[{"r":4,"g":18,"b":68},{"r":255,"g":120,"b":68},{"r":128,"g":255,"b":42}]},
+        "primary_color":{"r":4,"g":18,"b":68},
+        "secondary_color":{"r":255,"g":120,"b":68},
+        "brightness":0.75,"speed":1.0
+    });
+    let saved = rpc(
+        &pipe,
+        611,
+        "save_and_apply_profile",
+        json!({"profile":profile}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved["active_profile"], profile["name"]);
+    let reloaded = rpc(&pipe, 612, "load_config", json!({})).await.unwrap();
+    assert_eq!(
+        reloaded["active_effect"]["palette"],
+        profile["effect"]["palette"]
+    );
+    let exported = rpc(&pipe, 613, "export_settings", json!({})).await.unwrap();
+    assert!(exported["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["name"] == profile["name"]
+            && item["effect"]["palette"] == profile["effect"]["palette"]));
+    let deleted = rpc(
+        &pipe,
+        614,
+        "delete_profile",
+        json!({"name":profile["name"]}),
+    )
+    .await
+    .unwrap();
+    assert!(deleted["active_profile"].is_null());
+
     // -- clean shutdown -----------------------------------------------------------
     rpc(&pipe, 17, "quit", json!({})).await.unwrap();
     assert!(
@@ -547,7 +727,7 @@ async fn export_diagnostics_returns_sanitized_snapshot() {
         .await
         .unwrap();
     assert!(diag["version"].as_str().is_some(), "missing version");
-    assert_eq!(diag["config"]["active_effect"]["kind"], "pastel_diffusion");
+    assert_eq!(diag["config"]["active_effect"]["kind"], "halo_iro");
     assert!(diag["config"]["device_overrides"].is_object());
     assert!(diag["channels"].is_array());
     assert!(diag["pawnio"]["driver_installed"].is_boolean());

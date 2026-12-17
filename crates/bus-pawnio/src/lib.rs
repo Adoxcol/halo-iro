@@ -26,6 +26,8 @@ pub const PAWNIO_MODULES_RELEASES_URL: &str =
 /// Official signed module names from `namazso/PawnIO.Modules`.
 pub const MODULE_AMD_PIIX4: &str = "SmbusPIIX4.bin";
 pub const MODULE_INTEL_I801: &str = "SmbusI801.bin";
+pub const MODULE_NUVOTON_NCT6793: &str = "SmbusNCT6793.bin";
+pub const MODULE_INTEL_SKYLAKE_IMC: &str = "SmbusIntelSkylakeIMC.bin";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PawnIoStatus {

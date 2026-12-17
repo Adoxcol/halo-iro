@@ -75,15 +75,19 @@ fn worker(rig: Arc<crate::commands::Rig>, stopping: Arc<AtomicBool>) {
     let mut capture: Option<Capture> = None;
     let mut published = false;
     let mut last_gate = std::time::Instant::now() - GATE_POLL;
-    let mut selected = false;
+    let mut selected = crate::commands::load_config()
+        .map(|c| ambient_selected(&c))
+        .unwrap_or(false);
 
     while !stopping.load(Ordering::Relaxed) {
         let tick_start = std::time::Instant::now();
         if last_gate.elapsed() >= GATE_POLL {
             last_gate = std::time::Instant::now();
-            selected = crate::commands::load_config()
-                .map(|c| ambient_selected(&c))
-                .unwrap_or(false);
+            if let Ok(guard) = rig.try_lock() {
+                if let Ok(r) = guard.as_ref() {
+                    selected = ambient_selected(&r.config);
+                }
+            }
             if !selected {
                 // Effect deselected: release the duplication and fall back to
                 // the renderer's diffusion palette.
@@ -147,30 +151,68 @@ fn worker(rig: Arc<crate::commands::Rig>, stopping: Arc<AtomicBool>) {
 #[cfg(windows)]
 struct Capture {
     duplication: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
-    /// Retained so the COM device outlives the staging texture + context
-    /// for the whole capture session.
-    #[allow(dead_code)]
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
-    staging: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+    staging_w: u32,
+    staging_h: u32,
+    staging_fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+}
+
+#[cfg(windows)]
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let frac = (bits & 0x03ff) as u32;
+    let f = if exp == 0 {
+        if frac == 0 {
+            return if sign != 0 { -0.0 } else { 0.0 };
+        }
+        let mut e = -14i32;
+        let mut m = frac;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03ff;
+        let f_exp = (e + 127) as u32;
+        f32::from_bits((sign << 31) | (f_exp << 23) | (m << 13))
+    } else if exp == 31 {
+        return 0.0;
+    } else {
+        let f_exp = exp + 112;
+        f32::from_bits((sign << 31) | (f_exp << 23) | (frac << 13))
+    };
+    if f.is_finite() {
+        f
+    } else {
+        0.0
+    }
+}
+
+#[cfg(windows)]
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 #[cfg(windows)]
 impl Capture {
-    /// Build the duplication session for the primary monitor of adapter 0,
-    /// plus a 16x9 CPU-readable staging texture. `None` on any failure; the
-    /// worker retries on a later tick.
+    /// Build the duplication session for the primary monitor of adapter 0.
+    /// `None` on any failure; the worker retries on a later tick.
     fn init() -> Option<Capture> {
         use windows::core::Interface as _;
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
         use windows::Win32::Graphics::Direct3D11::{
-            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-            D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION,
-            D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_FLAG,
+            D3D11_SDK_VERSION,
         };
-        use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
-        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1};
 
         unsafe {
@@ -195,48 +237,73 @@ impl Capture {
             .ok()?;
             let device = device?;
             let context = context?;
-
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: GRID_W as u32,
-                Height: GRID_H as u32,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                ..Default::default()
-            };
-            let mut staging: Option<ID3D11Texture2D> = None;
-            device
-                .CreateTexture2D(&desc, None, Some(&mut staging))
-                .ok()?;
-            let staging = staging?;
-
             let duplication = output1.DuplicateOutput(&device).ok()?;
             Some(Capture {
                 duplication,
                 device,
                 context,
-                staging,
+                staging: None,
+                staging_w: 0,
+                staging_h: 0,
+                staging_fmt: DXGI_FORMAT_UNKNOWN,
             })
         }
     }
 
-    /// Grab at most one desktop frame and downscale it into a [`ScreenGrid`].
-    ///
-    /// - `Ok(Some(grid))`: a fresh frame was captured.
-    /// - `Ok(None)`: no new frame this tick (`DXGI_ERROR_WAIT_TIMEOUT`) or a
-    ///   transient map failure; the caller keeps the previous grid.
-    /// - `Err(())`: fatal (`DXGI_ERROR_ACCESS_LOST`, QI failure); the caller
-    ///   must tear the session down and re-initialize later.
+    fn ensure_staging(
+        &mut self,
+        w: u32,
+        h: u32,
+        fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    ) -> Option<&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+        if self.staging.is_some()
+            && self.staging_w == w
+            && self.staging_h == h
+            && self.staging_fmt == fmt
+        {
+            return self.staging.as_ref();
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut next: Option<ID3D11Texture2D> = None;
+        unsafe {
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut next))
+                .ok()?;
+        }
+        self.staging = next;
+        self.staging_w = w;
+        self.staging_h = h;
+        self.staging_fmt = fmt;
+        self.staging.as_ref()
+    }
+
+    /// Grab at most one desktop frame and sample it across the full screen into a
+    /// [`GRID_W`]x[`GRID_H`] [`ScreenGrid`].
     fn grab_frame(&mut self) -> Result<Option<halo_effect_engine::ScreenGrid>, ()> {
         use windows::core::Interface as _;
         use windows::Win32::Graphics::Direct3D11::{
-            ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+            ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
         };
         use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO};
 
@@ -257,39 +324,96 @@ impl Capture {
             }
         }
         let Some(resource) = resource else {
+            unsafe {
+                let _ = self.duplication.ReleaseFrame();
+            }
             return Ok(None);
         };
-        let texture = resource.cast::<ID3D11Texture2D>().map_err(|_| ())?;
+        let Ok(texture) = resource.cast::<ID3D11Texture2D>() else {
+            unsafe {
+                let _ = self.duplication.ReleaseFrame();
+            }
+            return Err(());
+        };
         unsafe {
-            // GPU-side stretch: the whole desktop frame lands in the 16x9
-            // staging texture, so the CPU only reads 576 pixels per tick.
-            self.context
-                .CopySubresourceRegion(&self.staging, 0, 0, 0, 0, &texture, 0, None);
+            let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut tex_desc);
+            let bpp = match tex_desc.Format {
+                DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM => 4usize,
+                DXGI_FORMAT_R16G16B16A16_FLOAT => 8usize,
+                _ => {
+                    let _ = self.duplication.ReleaseFrame();
+                    return Ok(None);
+                }
+            };
+            if tex_desc.Width == 0 || tex_desc.Height == 0 {
+                let _ = self.duplication.ReleaseFrame();
+                return Ok(None);
+            }
+            let w = tex_desc.Width;
+            let h = tex_desc.Height;
+            let fmt = tex_desc.Format;
+            let Some(staging) = self.ensure_staging(w, h, fmt).cloned() else {
+                let _ = self.duplication.ReleaseFrame();
+                return Ok(None);
+            };
+            self.context.CopyResource(&staging, &texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             if self
                 .context
-                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .is_err()
             {
                 let _ = self.duplication.ReleaseFrame();
                 return Ok(None);
             }
-            let base = mapped.pData as *const u8;
             let pitch = mapped.RowPitch as usize;
+            let min_row_bytes = (w as usize).saturating_mul(bpp);
             let mut pixels = Vec::with_capacity(GRID_W * GRID_H);
-            for y in 0..GRID_H {
-                let row = std::slice::from_raw_parts(base.add(y * pitch), GRID_W * 4);
-                for px in row.as_chunks::<4>().0 {
-                    // Desktop duplication surfaces are BGRA8.
-                    pixels.push(halo_core_types::Color {
-                        r: px[2],
-                        g: px[1],
-                        b: px[0],
-                    });
+            if !mapped.pData.is_null() && pitch >= min_row_bytes {
+                let total_bytes = pitch.saturating_mul(h as usize);
+                let data = std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes);
+                for gy in 0..GRID_H {
+                    let sy = ((gy * 2 + 1) * (h as usize) / (GRID_H * 2)).min(h as usize - 1);
+                    let row_off = sy * pitch;
+                    for gx in 0..GRID_W {
+                        let sx = ((gx * 2 + 1) * (w as usize) / (GRID_W * 2)).min(w as usize - 1);
+                        let off = row_off + sx * bpp;
+                        if off + bpp > data.len() {
+                            pixels.push(halo_core_types::Color::BLACK);
+                            continue;
+                        }
+                        let color = if fmt == DXGI_FORMAT_B8G8R8A8_UNORM {
+                            halo_core_types::Color {
+                                r: data[off + 2],
+                                g: data[off + 1],
+                                b: data[off],
+                            }
+                        } else if fmt == DXGI_FORMAT_R8G8B8A8_UNORM {
+                            halo_core_types::Color {
+                                r: data[off],
+                                g: data[off + 1],
+                                b: data[off + 2],
+                            }
+                        } else {
+                            let r = half_to_f32(u16::from_le_bytes([data[off], data[off + 1]]));
+                            let g = half_to_f32(u16::from_le_bytes([data[off + 2], data[off + 3]]));
+                            let b = half_to_f32(u16::from_le_bytes([data[off + 4], data[off + 5]]));
+                            halo_core_types::Color {
+                                r: linear_to_srgb_u8(r),
+                                g: linear_to_srgb_u8(g),
+                                b: linear_to_srgb_u8(b),
+                            }
+                        };
+                        pixels.push(color);
+                    }
                 }
             }
-            self.context.Unmap(&self.staging, 0);
+            self.context.Unmap(&staging, 0);
             let _ = self.duplication.ReleaseFrame();
+            if pixels.len() != GRID_W * GRID_H {
+                return Ok(None);
+            }
             Ok(Some(halo_effect_engine::ScreenGrid {
                 width: GRID_W,
                 height: GRID_H,
@@ -325,6 +449,8 @@ mod tests {
             EffectSpec::AmbientScreen {
                 speed: 1.0,
                 brightness: 0.8,
+                picture_mode: Default::default(),
+                palette: None,
             },
             HashMap::new(),
         );
@@ -342,6 +468,8 @@ mod tests {
                 effect_override: Some(EffectSpec::AmbientScreen {
                     speed: 1.0,
                     brightness: 1.0,
+                    picture_mode: Default::default(),
+                    palette: None,
                 }),
                 color_override: None,
             },
@@ -358,7 +486,10 @@ mod tests {
             DeviceOverride {
                 sync_mode: None,
                 brightness_override: Some(0.5),
-                effect_override: Some(EffectSpec::WarmCandle { speed: 1.0 }),
+                effect_override: Some(EffectSpec::WarmCandle {
+                    speed: 1.0,
+                    palette: None,
+                }),
                 color_override: None,
             },
         );

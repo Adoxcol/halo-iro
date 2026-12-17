@@ -11,14 +11,270 @@ use halo_effect_engine::{CanvasRenderer, ScreenGrid};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Condvar, Mutex,
 };
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+struct DeviceMailboxState {
+    stop: bool,
+    pending: Vec<(u64, bool, PlannedWrite)>,
+    pended_retry: Vec<(u64, bool, PlannedWrite)>,
+    last_dispatched: HashMap<usize, (u64, bool, Option<Vec<Color>>)>,
+}
+
+struct DeviceWorkerHandle {
+    device_id: String,
+    unavailable: Arc<AtomicBool>,
+    mailbox: Arc<(Mutex<DeviceMailboxState>, Condvar)>,
+    outcomes: Arc<Mutex<Vec<(u64, PlannedWrite, WriteOutcome)>>>,
+    join: Option<JoinHandle<Box<dyn RgbDevice>>>,
+}
+
+impl DeviceWorkerHandle {
+    fn spawn(mut dev: Box<dyn RgbDevice>, bank_rev: Arc<AtomicU64>) -> Self {
+        let device_id = dev.descriptor().id.clone();
+        let unavailable = Arc::new(AtomicBool::new(dev.unavailable()));
+        let mailbox = Arc::new((
+            Mutex::new(DeviceMailboxState {
+                stop: false,
+                pending: Vec::new(),
+                pended_retry: Vec::new(),
+                last_dispatched: HashMap::new(),
+            }),
+            Condvar::new(),
+        ));
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+
+        let w_unavailable = Arc::clone(&unavailable);
+        let w_mailbox = Arc::clone(&mailbox);
+        let w_outcomes = Arc::clone(&outcomes);
+        let thread_name = format!(
+            "halo-dev-{}",
+            device_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(20)
+                .collect::<String>()
+        );
+        let builder = std::thread::Builder::new().name(thread_name);
+        let spawn_fn = move || -> Box<dyn RgbDevice> {
+            let (lock, cvar) = &*w_mailbox;
+            let mut batch: Vec<(u64, bool, PlannedWrite)> = Vec::new();
+            loop {
+                batch.clear();
+                {
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if state.stop {
+                            return dev;
+                        }
+                        if !state.pending.is_empty() {
+                            std::mem::swap(&mut batch, &mut state.pending);
+                            // Drop any stale pended_retry entries superseded by a new pending write for the same channel.
+                            state.pended_retry.retain(|(_, _, rw)| {
+                                !batch.iter().any(|(_, _, nw)| nw.channel == rw.channel)
+                            });
+                            if !state.pended_retry.is_empty() {
+                                batch.append(&mut state.pended_retry);
+                            }
+                            break;
+                        }
+                        if !state.pended_retry.is_empty() {
+                            let (guard, timeout_res) = cvar
+                                .wait_timeout(state, Duration::from_millis(20))
+                                .unwrap_or_else(|e| e.into_inner());
+                            state = guard;
+                            if state.stop {
+                                return dev;
+                            }
+                            if !state.pending.is_empty() {
+                                std::mem::swap(&mut batch, &mut state.pending);
+                                state.pended_retry.retain(|(_, _, rw)| {
+                                    !batch.iter().any(|(_, _, nw)| nw.channel == rw.channel)
+                                });
+                                batch.append(&mut state.pended_retry);
+                                break;
+                            }
+                            if timeout_res.timed_out() && !state.pended_retry.is_empty() {
+                                std::mem::swap(&mut batch, &mut state.pended_retry);
+                                break;
+                            }
+                            continue;
+                        }
+                        state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+
+                let is_unavail = dev.unavailable();
+                w_unavailable.store(is_unavail, Ordering::Release);
+                if is_unavail {
+                    let mut out = w_outcomes.lock().unwrap_or_else(|e| e.into_inner());
+                    for (rev, _, w) in batch.drain(..) {
+                        out.push((rev, w, WriteOutcome::Unavailable));
+                    }
+                    continue;
+                }
+
+                for (rev, blackout, w) in batch.drain(..) {
+                    let current_rev = bank_rev.load(Ordering::Acquire);
+                    if rev != current_rev {
+                        lock.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last_dispatched
+                            .remove(&w.channel);
+                        w_outcomes.lock().unwrap_or_else(|e| e.into_inner()).push((
+                            rev,
+                            w,
+                            WriteOutcome::Pended,
+                        ));
+                        continue;
+                    }
+                    let outcome = match &w.frame {
+                        None => WriteOutcome::Available,
+                        Some(f) => {
+                            let res = if blackout {
+                                dev.write_channel(w.channel, f).map(|()| true)
+                            } else if w.static_only {
+                                dev.try_write_static(w.channel, f)
+                            } else {
+                                dev.try_write_channel(w.channel, f)
+                            };
+                            match res {
+                                Ok(true) => WriteOutcome::Sent,
+                                Ok(false) => {
+                                    // Keep the latest throttled/pended write in `pended_retry` so
+                                    // one-shot static clicks complete automatically once cooldown expires.
+                                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                    if !state.pending.iter().any(|(_, _, p)| p.channel == w.channel)
+                                    {
+                                        state
+                                            .pended_retry
+                                            .retain(|(_, _, p)| p.channel != w.channel);
+                                        state.pended_retry.push((
+                                            rev,
+                                            blackout,
+                                            PlannedWrite {
+                                                static_only: w.static_only,
+                                                key: w.key.clone(),
+                                                device_id: w.device_id.clone(),
+                                                channel: w.channel,
+                                                frame: w.frame.clone(),
+                                                intended: w.intended.clone(),
+                                            },
+                                        ));
+                                    }
+                                    WriteOutcome::Pended
+                                }
+                                Err(halo_core_types::DeviceError::TransientIo(e)) => {
+                                    lock.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .last_dispatched
+                                        .remove(&w.channel);
+                                    WriteOutcome::TransientFailed(e)
+                                }
+                                Err(e) => {
+                                    lock.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .last_dispatched
+                                        .remove(&w.channel);
+                                    WriteOutcome::Failed(e.to_string())
+                                }
+                            }
+                        }
+                    };
+                    w_outcomes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((rev, w, outcome));
+                }
+                w_unavailable.store(dev.unavailable(), Ordering::Release);
+            }
+        };
+        let join = builder
+            .spawn(spawn_fn)
+            .unwrap_or_else(|_| std::thread::spawn(move || unreachable!("spawn failed")));
+        Self {
+            device_id,
+            unavailable,
+            mailbox,
+            outcomes,
+            join: Some(join),
+        }
+    }
+
+    fn enqueue(&self, revision: u64, blackout: bool, w: PlannedWrite) {
+        let (lock, cvar) = &*self.mailbox;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let same_as_last = state
+            .last_dispatched
+            .get(&w.channel)
+            .is_some_and(|(r, b, f)| *r == revision && *b == blackout && *f == w.frame);
+        if w.frame.is_some() && same_as_last {
+            return;
+        }
+        if w.frame.is_some() {
+            state
+                .last_dispatched
+                .insert(w.channel, (revision, blackout, w.frame.clone()));
+        }
+        if let Some(slot) = state
+            .pending
+            .iter_mut()
+            .find(|(_, _, p)| p.channel == w.channel)
+        {
+            *slot = (revision, blackout, w);
+        } else {
+            state.pending.push((revision, blackout, w));
+        }
+        cvar.notify_one();
+    }
+
+    fn drain_outcomes(&self) -> Vec<(u64, PlannedWrite, WriteOutcome)> {
+        let mut out = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *out)
+    }
+
+    fn stop_and_join(&mut self) -> Option<Box<dyn RgbDevice>> {
+        {
+            let (lock, cvar) = &*self.mailbox;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.stop = true;
+            cvar.notify_all();
+        }
+        self.join.take().and_then(|h| h.join().ok())
+    }
+}
 
 struct DeviceBank {
     handles: Mutex<Vec<Box<dyn RgbDevice>>>,
-    revision: AtomicU64,
+    workers: Mutex<Option<Vec<DeviceWorkerHandle>>>,
+    revision: Arc<AtomicU64>,
+}
+
+impl DeviceBank {
+    fn stop_workers(&self) {
+        let workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(mut list) = workers {
+            let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            for mut w in list.drain(..) {
+                if let Some(dev) = w.stop_and_join() {
+                    handles.push(dev);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DeviceBank {
+    fn drop(&mut self) {
+        self.stop_workers();
+    }
 }
 
 pub struct RenderPlan {
@@ -34,6 +290,7 @@ struct PlannedWrite {
     device_id: String,
     channel: usize,
     frame: Option<Vec<Color>>,
+    intended: Option<Vec<Color>>,
 }
 
 impl RenderPlan {
@@ -51,6 +308,7 @@ impl RenderPlan {
 enum WriteOutcome {
     Sent,
     Pended,
+    TransientFailed(String),
     Available,
     Unavailable,
     Missing,
@@ -60,7 +318,7 @@ enum WriteOutcome {
 pub struct RenderResults {
     bank: Arc<DeviceBank>,
     revision: u64,
-    outcomes: Vec<(PlannedWrite, WriteOutcome)>,
+    outcomes: Vec<(u64, PlannedWrite, WriteOutcome)>,
 }
 
 /// One sanitized recent hardware-write result, kept for diagnostics export.
@@ -134,6 +392,8 @@ impl StaticAmbient {
 pub struct Lighting {
     pub gpu_diagnostics: Vec<String>,
     pub ram_diagnostics: Vec<String>,
+    pub loaded_plugins: Vec<crate::plugin_loader::LoadedPluginInfo>,
+    pub plugin_warnings: Vec<String>,
     bank: Arc<DeviceBank>,
     lamp_names: HashMap<String, String>,
     unavailable: HashSet<String>,
@@ -144,10 +404,13 @@ pub struct Lighting {
     pub config: HaloConfig,
     defaults: Vec<Channel>,
     identify: Option<IdentifySession>,
+    calibration_preview: Option<Color>,
     active: bool,
     last: HashMap<String, Vec<Color>>,
+    intended_last: HashMap<String, Vec<Color>>,
     clear_hidden: HashSet<String>,
     failed: std::collections::HashSet<String>,
+    transient_streaks: HashMap<String, u8>,
     pub error: Option<String>,
     /// Latest downscaled desktop capture for `EffectSpec::AmbientScreen`,
     /// published by the daemon's DXGI capture worker (`crate::ambient`).
@@ -217,7 +480,11 @@ fn classify(
                 .map_or(number, |v| v.saturating_sub(0x70) + 1);
         return (format!("{generation} RAM {slot}"), Category::Ram, true);
     }
-    if d.bus == DeviceBus::NvapiI2c || d.id.contains("rtx3080") {
+    if matches!(
+        d.bus,
+        DeviceBus::NvapiI2c | DeviceBus::AmdAdlxI2c | DeviceBus::IntelIgclI2c
+    ) || d.id.contains("rtx3080")
+    {
         let name = if d
             .model
             .to_ascii_lowercase()
@@ -280,6 +547,7 @@ impl Lighting {
         config: &HaloConfig,
         gpu_log: &mut Vec<String>,
         ram_log: &mut Vec<String>,
+        plugins: &[crate::plugin_loader::DevicePluginManifest],
     ) -> Result<Vec<Box<dyn RgbDevice>>, String> {
         let mut devices: Vec<Box<dyn RgbDevice>> = Vec::new();
         if std::env::var_os("HALO_IRO_FORCE_VIRTUAL_RIG").is_some() {
@@ -313,20 +581,6 @@ impl Lighting {
                 Err(e) => eprintln!("X870 discovery: {e}"),
             }
         }
-        if config.experimental_devices {
-            crate::boards::discover(&api, &yielded, &mut claimed, &mut devices);
-            crate::qmk_via::discover(&api, &yielded, &mut claimed, &mut devices);
-        }
-        devices.extend(crate::gpu::detect_configured(
-            gpu_log,
-            config.experimental_devices,
-        ));
-        if config.pawnio_opt_in {
-            match crate::ene_ram::discover_configured(true, ram_log, config.experimental_devices) {
-                Ok(dimms) => devices.extend(dimms),
-                Err(e) => ram_log.push(format!("RAM discovery: {e}")),
-            }
-        }
         let peripherals = crate::peripherals::discover(&api, &|v, p| {
             yielded(v, p)
                 || claimed.contains(&format!("{v:04x}:{p:04x}"))
@@ -338,6 +592,24 @@ impl Lighting {
             }
         }
         devices.extend(peripherals);
+        if config.experimental_devices {
+            crate::boards::discover(&api, &yielded, &mut claimed, &mut devices);
+            crate::qmk_via::discover(&api, &yielded, &mut claimed, &mut devices);
+            crate::hyperx_planar::discover(&api, &yielded, &mut claimed, plugins, &mut devices);
+            crate::hubs::discover(&api, &yielded, &mut claimed, &mut devices);
+        }
+        crate::gpu::detect_hid_gpus(&api, &yielded, &mut claimed, &mut devices);
+        devices.extend(crate::gpu::detect_configured(
+            gpu_log,
+            config.experimental_devices,
+        ));
+        devices.extend(crate::network::discover(config));
+        if config.pawnio_opt_in || halo_bus_pawnio::probe_status(false).driver_installed {
+            match crate::ene_ram::discover_configured(true, ram_log, config.experimental_devices) {
+                Ok(dimms) => devices.extend(dimms),
+                Err(e) => ram_log.push(format!("RAM discovery: {e}")),
+            }
+        }
         // Windows LampArray must never double-drive hardware a dedicated HID
         // driver above already owns (DrunkDeer, Razer, Gigabyte ITE, ...).
         let skip: Vec<String> = config
@@ -355,10 +627,19 @@ impl Lighting {
     pub fn discover(config: HaloConfig) -> Result<Self, String> {
         let mut gpu_diagnostics = vec![];
         let mut ram_diagnostics = vec![];
-        let devices = Self::open_devices(&config, &mut gpu_diagnostics, &mut ram_diagnostics)?;
+        let (manifests, loaded_plugins, plugin_warnings) =
+            crate::plugin_loader::load_user_plugins();
+        let devices = Self::open_devices(
+            &config,
+            &mut gpu_diagnostics,
+            &mut ram_diagnostics,
+            &manifests,
+        )?;
         let mut rig = Self::from_devices(config, devices)?;
         rig.gpu_diagnostics = gpu_diagnostics;
         rig.ram_diagnostics = ram_diagnostics;
+        rig.loaded_plugins = loaded_plugins;
+        rig.plugin_warnings = plugin_warnings;
         Ok(rig)
     }
 
@@ -388,6 +669,7 @@ impl Lighting {
                         category: Default::default(),
                         auto_classified: false,
                         hidden: false,
+                        locked: false,
                         physical_positions: vec![],
                         template: if d.requires_pawnio {
                             DeviceTemplate::RamStick
@@ -441,20 +723,7 @@ impl Lighting {
                 });
             }
         }
-        let cols = if defaults.len() <= 2 {
-            defaults.len().max(1)
-        } else if defaults.len() <= 4 {
-            2
-        } else {
-            3
-        };
-        let rows = defaults.len().div_ceil(cols);
-        for (i, ch) in defaults.iter_mut().enumerate() {
-            ch.mapping.position = Point2D {
-                x: ((i % cols) as f32 + 0.5) / cols as f32,
-                y: ((i / cols) as f32 + 0.5) / rows as f32,
-            };
-        }
+        apply_smart_default_layout(&mut defaults);
         let lamp_names = devices
             .iter()
             .map(|d| d.descriptor())
@@ -464,7 +733,8 @@ impl Lighting {
         let mut rig = Self {
             bank: Arc::new(DeviceBank {
                 handles: Mutex::new(devices),
-                revision: AtomicU64::new(0),
+                workers: Mutex::new(None),
+                revision: Arc::new(AtomicU64::new(0)),
             }),
             lamp_names,
             unavailable: HashSet::new(),
@@ -474,10 +744,13 @@ impl Lighting {
             channels: Vec::new(),
             config: HaloConfig::default(),
             identify: None,
+            calibration_preview: None,
             active: false,
             last: HashMap::new(),
+            intended_last: HashMap::new(),
             clear_hidden: HashSet::new(),
             failed: Default::default(),
+            transient_streaks: HashMap::new(),
             error: None,
             screen: None,
             target_screen: None,
@@ -487,6 +760,8 @@ impl Lighting {
             static_ambient: StaticAmbient::default(),
             gpu_diagnostics: vec![],
             ram_diagnostics: vec![],
+            loaded_plugins: vec![],
+            plugin_warnings: vec![],
             recent: std::collections::VecDeque::new(),
         };
         rig.apply(config);
@@ -550,6 +825,9 @@ impl Lighting {
         }
         self.clear_hidden
             .retain(|key| config.mappings.get(key).is_some_and(|m| m.hidden));
+        if self.config.color_calibrations != config.color_calibrations {
+            self.last.clear();
+        }
         self.config = config;
         // A paint edit must not force identical frames onto unrelated static keyboards.
         // The diff in render_plan determines which channels actually changed.
@@ -562,17 +840,23 @@ impl Lighting {
             .find(|ch| ch.channel_id == key)
             .ok_or_else(|| std::io::Error::other("Unknown layout channel"))?;
         if let Some(m) = c.mappings.get_mut(key) {
+            if m.locked {
+                return Err(std::io::Error::other("Device is locked"));
+            }
             m.position = d.mapping.position;
             m.rotation_deg = 0.;
-            m.scale = 1.;
+            m.scale = d.mapping.scale;
         }
         Ok(())
     }
     pub fn reset_layout(&self, c: &mut HaloConfig) {
         for ch in &self.defaults {
             if let Some(m) = c.mappings.get_mut(&ch.channel_id) {
+                if m.locked {
+                    continue;
+                }
                 m.position = ch.mapping.position;
-                m.scale = 1.;
+                m.scale = ch.mapping.scale;
                 m.rotation_deg = 0.;
             }
         }
@@ -606,10 +890,19 @@ impl Lighting {
     fn invalidate_plan(&mut self) {
         self.bank.revision.fetch_add(1, Ordering::AcqRel);
         self.last.clear();
+        self.intended_last.clear();
+    }
+    pub fn set_calibration_preview(&mut self, color: Option<Color>) {
+        self.calibration_preview = color;
+        self.invalidate_plan();
+    }
+    pub fn calibration_preview(&self) -> Option<Color> {
+        self.calibration_preview
     }
     /// Called outside the rig lock before opening replacement handles.
     pub fn retire(&mut self) {
         self.invalidate_plan();
+        self.bank.stop_workers();
         self.bank
             .handles
             .lock()
@@ -620,6 +913,7 @@ impl Lighting {
         self.active = true;
         self.blackout = false;
         self.failed.clear();
+        self.transient_streaks.clear();
         self.error = None;
         self.invalidate_plan();
     }
@@ -631,6 +925,7 @@ impl Lighting {
         self.active = false;
         self.blackout = true;
         self.identify = None;
+        self.calibration_preview = None;
         self.failed.clear();
         self.invalidate_plan();
         Ok(false)
@@ -646,6 +941,7 @@ impl Lighting {
         self.active = false;
         self.blackout = true;
         self.identify = None;
+        self.calibration_preview = None;
         self.failed.clear();
         self.invalidate_plan();
     }
@@ -699,6 +995,9 @@ impl Lighting {
             None
         };
         sample
+            .map(|color| {
+                halo_effect_engine::tint_ambient_color(color, cfg.active_effect.palette_colors())
+            })
             .unwrap_or_else(|| {
                 halo_effect_engine::sample_live(
                     pt.unwrap_or_default(),
@@ -749,7 +1048,7 @@ impl Lighting {
                     || ch.mapping.sync_mode == Some(DeviceSyncMode::StaticOnly)
                     || matches!(effect, halo_core_types::EffectSpec::AmbientScreen { .. }))
             {
-                if let Some(f) = self.last.get(k) {
+                if let Some(f) = self.intended_last.get(k).or_else(|| self.last.get(k)) {
                     frames.insert(k.clone(), f.clone());
                 }
             }
@@ -789,7 +1088,11 @@ impl Lighting {
             .filter(|ch| ch.mapping.sync_mode == Some(DeviceSyncMode::StaticOnly))
             .filter_map(|ch| {
                 let key = HaloConfig::mapping_key(&ch.mapping.device_id, ch.mapping.channel_index);
-                let color = *self.last.get(&key)?.first()?;
+                let color = *self
+                    .intended_last
+                    .get(&key)
+                    .or_else(|| self.last.get(&key))?
+                    .first()?;
                 Some((key, color))
             })
             .collect()
@@ -827,17 +1130,28 @@ impl Lighting {
             } => (*primary, *secondary, *brightness, *speed),
             EffectSpec::SpectrumWave {
                 brightness, speed, ..
+            }
+            | EffectSpec::HaloIro {
+                brightness, speed, ..
+            }
+            | EffectSpec::HaloIroV2 {
+                brightness, speed, ..
+            }
+            | EffectSpec::PastelDiffusion {
+                brightness, speed, ..
             } => (cfg.primary_color, cfg.secondary_color, *brightness, *speed),
-            EffectSpec::RainbowCycle { speed } => {
+            EffectSpec::RainbowCycle { speed, .. } => {
                 (cfg.primary_color, cfg.secondary_color, 1., *speed)
             }
             _ => return None,
         };
+        let cal = self.config.color_calibrations.get(&ch.channel_id);
+        let apply_cal = |c: Color| cal.map_or(c, |k| k.apply(c));
         let brightness = (b * self.idle_scale * gain).clamp(0., 1.);
         (brightness > 0.).then_some(Handoff {
             effect,
-            primary,
-            secondary,
+            primary: apply_cal(primary),
+            secondary: apply_cal(secondary),
             brightness,
             speed: (cfg.speed * rate).clamp(0.1, 3.),
         })
@@ -846,6 +1160,7 @@ impl Lighting {
     /// Called after joining the render thread, with exclusive ownership of the retired rig.
     pub fn finish_quit(&mut self) {
         use halo_core_types::EffectSpec;
+        self.bank.stop_workers();
         let was_identifying = self.identify.take().is_some();
         let pending = self.render_plan(self.scene_time);
         let mut animations = Vec::new();
@@ -873,8 +1188,10 @@ impl Lighting {
             // Finish a pending still edit or blackout, and never leave an identify pulse behind.
             let still = matches!(
                 spec,
-                EffectSpec::CustomLeds { .. }
-                    | EffectSpec::SolidColor
+                EffectSpec::CustomLeds {
+                    animation: halo_core_types::CustomAnimationMode::Static,
+                    ..
+                } | EffectSpec::SolidColor
                     | EffectSpec::StaticColor { .. }
             ) || custom.is_some_and(|o| o.color_override.is_some())
                 || m.sync_mode == Some(DeviceSyncMode::StaticOnly);
@@ -922,39 +1239,83 @@ impl Lighting {
                 continue;
             }
             let key = HaloConfig::mapping_key(&m.device_id, m.channel_index);
-            let frame = if m.hidden {
-                Some(vec![Color::BLACK; m.led_count])
+            let identifying_this = self
+                .identify
+                .as_ref()
+                .is_some_and(|s| s.device_id == m.device_id && s.channel_index == m.channel_index);
+            let (frame, intended) = if m.hidden {
+                let off = vec![Color::BLACK; m.led_count];
+                (Some(off.clone()), Some(off))
             } else if self.active || self.identify.is_some() {
-                let (effect, brightness) = halo_effect_engine::apply_device_override(
-                    &self.config.active_effect,
-                    self.config.brightness.clamp(0.0, 1.0),
-                    self.config.device_overrides.get(&key),
-                );
-                let globals = halo_effect_engine::RenderGlobals {
-                    brightness: (brightness * self.idle_scale).clamp(0.0, 1.0),
-                    speed: 1.0,
-                    primary: self.config.primary_color,
-                    secondary: self.config.secondary_color,
-                };
-                let screen = if m.sync_mode == Some(DeviceSyncMode::StaticOnly) {
-                    self.static_ambient.published.as_ref().map(|(_, grid)| grid)
+                let intended_colors = if self.identify.is_none() {
+                    if let Some(ref_color) = self.calibration_preview {
+                        vec![ref_color.scale(self.idle_scale); m.led_count]
+                    } else {
+                        let (effect, brightness) = halo_effect_engine::apply_device_override(
+                            &self.config.active_effect,
+                            self.config.brightness.clamp(0.0, 1.0),
+                            self.config.device_overrides.get(&key),
+                        );
+                        let globals = halo_effect_engine::RenderGlobals {
+                            brightness: (brightness * self.idle_scale).clamp(0.0, 1.0),
+                            speed: 1.0,
+                            primary: self.config.primary_color,
+                            secondary: self.config.secondary_color,
+                        };
+                        let screen = if m.sync_mode == Some(DeviceSyncMode::StaticOnly) {
+                            self.static_ambient.published.as_ref().map(|(_, grid)| grid)
+                        } else {
+                            self.screen.as_ref()
+                        };
+                        CanvasRenderer::new().render_live(
+                            m,
+                            &effect,
+                            self.identify.as_ref(),
+                            t,
+                            &globals,
+                            screen,
+                            &self.audio,
+                        )
+                    }
                 } else {
-                    self.screen.as_ref()
+                    let (effect, brightness) = halo_effect_engine::apply_device_override(
+                        &self.config.active_effect,
+                        self.config.brightness.clamp(0.0, 1.0),
+                        self.config.device_overrides.get(&key),
+                    );
+                    let globals = halo_effect_engine::RenderGlobals {
+                        brightness: (brightness * self.idle_scale).clamp(0.0, 1.0),
+                        speed: 1.0,
+                        primary: self.config.primary_color,
+                        secondary: self.config.secondary_color,
+                    };
+                    CanvasRenderer::new().render_live(
+                        m,
+                        &effect,
+                        self.identify.as_ref(),
+                        t,
+                        &globals,
+                        self.screen.as_ref(),
+                        &self.audio,
+                    )
                 };
-                let colors = CanvasRenderer::new().render_live(
-                    m,
-                    &effect,
-                    self.identify.as_ref(),
-                    t,
-                    &globals,
-                    screen,
-                    &self.audio,
-                );
-                (self.last.get(&key) != Some(&colors)).then_some(colors)
+                let mut colors = intended_colors.clone();
+                if !identifying_this {
+                    if let Some(cal) = self.config.color_calibrations.get(&key) {
+                        cal.apply_slice(&mut colors);
+                    }
+                }
+                let changed = self.last.get(&key) != Some(&colors);
+                if changed {
+                    (Some(colors), Some(intended_colors))
+                } else {
+                    (None, None)
+                }
             } else if self.blackout && !self.last.contains_key(&key) {
-                Some(vec![Color::BLACK; m.led_count])
+                let off = vec![Color::BLACK; m.led_count];
+                (Some(off.clone()), Some(off))
             } else {
-                None
+                (None, None)
             };
             if frame.is_some() || self.lamp_names.contains_key(&m.device_id) {
                 writes.push(PlannedWrite {
@@ -963,6 +1324,7 @@ impl Lighting {
                     device_id: m.device_id.clone(),
                     channel: m.channel_index,
                     frame,
+                    intended,
                 });
             }
         }
@@ -974,14 +1336,63 @@ impl Lighting {
         }
     }
 
-    /// Only the I/O worker takes this lock. RPCs can inspect and update the rig during a transfer.
-    pub fn write_plan(plan: RenderPlan, stopping: &std::sync::atomic::AtomicBool) -> RenderResults {
+    /// Dispatch frame writes onto per-device non-blocking workers with latest-frame
+    /// coalescing so slow SMBus/I2C transfers never stall fast USB HID animation.
+    pub fn dispatch_plan(plan: RenderPlan, stopping: &AtomicBool) -> RenderResults {
         let RenderPlan {
             bank,
             revision,
             writes,
             blackout,
         } = plan;
+        let mut outcomes = Vec::with_capacity(writes.len());
+        if !stopping.load(Ordering::Acquire) {
+            let mut guard = bank.workers.lock().unwrap_or_else(|e| e.into_inner());
+            let workers = guard.get_or_insert_with(|| {
+                let mut handles = bank.handles.lock().unwrap_or_else(|e| e.into_inner());
+                handles
+                    .drain(..)
+                    .map(|dev| DeviceWorkerHandle::spawn(dev, Arc::clone(&bank.revision)))
+                    .collect()
+            });
+            for worker in workers.iter() {
+                outcomes.extend(worker.drain_outcomes());
+            }
+            if bank.revision.load(Ordering::Acquire) == revision {
+                for w in writes {
+                    if let Some(worker) = workers.iter().find(|wk| wk.device_id == w.device_id) {
+                        if w.frame.is_none() {
+                            let status = if worker.unavailable.load(Ordering::Acquire) {
+                                WriteOutcome::Unavailable
+                            } else {
+                                WriteOutcome::Available
+                            };
+                            outcomes.push((revision, w, status));
+                        } else {
+                            worker.enqueue(revision, blackout, w);
+                        }
+                    } else {
+                        outcomes.push((revision, w, WriteOutcome::Missing));
+                    }
+                }
+            }
+        }
+        RenderResults {
+            bank,
+            revision,
+            outcomes,
+        }
+    }
+
+    /// Synchronous blocking execution preserved for deterministic tests and one-shot calls.
+    pub fn write_plan(plan: RenderPlan, stopping: &AtomicBool) -> RenderResults {
+        let RenderPlan {
+            bank,
+            revision,
+            writes,
+            blackout,
+        } = plan;
+        bank.stop_workers();
         let mut outcomes = Vec::with_capacity(writes.len());
         if !writes.is_empty() {
             let mut devices = bank.handles.lock().unwrap_or_else(|e| e.into_inner());
@@ -1014,8 +1425,8 @@ impl Lighting {
                             match result {
                                 Ok(true) => WriteOutcome::Sent,
                                 Ok(false) => WriteOutcome::Pended,
-                                Err(halo_core_types::DeviceError::TransientIo(_)) => {
-                                    WriteOutcome::Pended
+                                Err(halo_core_types::DeviceError::TransientIo(e)) => {
+                                    WriteOutcome::TransientFailed(e)
                                 }
                                 Err(e) => {
                                     failed.insert(w.device_id.clone());
@@ -1025,7 +1436,7 @@ impl Lighting {
                         }
                     },
                 };
-                outcomes.push((w, outcome));
+                outcomes.push((revision, w, outcome));
             }
         }
         RenderResults {
@@ -1039,17 +1450,21 @@ impl Lighting {
         if !Arc::ptr_eq(&self.bank, &results.bank) {
             return;
         }
-        if self.bank.revision.load(Ordering::Acquire) != results.revision {
-            // An older transfer may have reached the wire during an edit.
-            for (w, _) in results.outcomes {
-                self.last.remove(&w.key);
-            }
+        let current_rev = self.bank.revision.load(Ordering::Acquire);
+        if current_rev != results.revision && results.outcomes.is_empty() {
             return;
         }
-        for (w, outcome) in results.outcomes {
+        for (outcome_rev, w, outcome) in results.outcomes {
+            if outcome_rev != current_rev {
+                // An older transfer may have reached the wire during an edit.
+                self.last.remove(&w.key);
+                self.intended_last.remove(&w.key);
+                continue;
+            }
             let label = match &outcome {
                 WriteOutcome::Sent => "sent".to_string(),
                 WriteOutcome::Pended => "pended".to_string(),
+                WriteOutcome::TransientFailed(e) => format!("transient failure: {e}"),
                 WriteOutcome::Available => "available".to_string(),
                 WriteOutcome::Unavailable => "unavailable".to_string(),
                 WriteOutcome::Missing => "missing".to_string(),
@@ -1072,12 +1487,37 @@ impl Lighting {
             match outcome {
                 WriteOutcome::Sent => {
                     self.clear_hidden.remove(&w.key);
+                    self.transient_streaks.remove(&w.device_id);
+                    if self.failed.is_empty()
+                        && self
+                            .error
+                            .as_deref()
+                            .is_some_and(|msg| msg.starts_with(&w.device_id))
+                    {
+                        self.error = None;
+                    }
                     if let Some(colors) = w.frame {
-                        self.last.insert(w.key, colors);
+                        self.last.insert(w.key.clone(), colors);
+                    }
+                    if let Some(intended) = w.intended {
+                        self.intended_last.insert(w.key, intended);
                     }
                 }
                 WriteOutcome::Pended | WriteOutcome::Missing => {
                     self.last.remove(&w.key);
+                    self.intended_last.remove(&w.key);
+                }
+                WriteOutcome::TransientFailed(e) => {
+                    self.last.remove(&w.key);
+                    self.intended_last.remove(&w.key);
+                    let streak = self
+                        .transient_streaks
+                        .entry(w.device_id.clone())
+                        .or_insert(0);
+                    *streak = streak.saturating_add(1);
+                    if *streak >= 2 {
+                        self.error = Some(format!("{}: {e}", w.device_id));
+                    }
                 }
                 WriteOutcome::Failed(e) => {
                     self.error = Some(format!("{}: {e}", w.device_id));
@@ -1094,6 +1534,146 @@ impl Lighting {
     }
 }
 
+fn smart_default_scale(cat: halo_core_types::DeviceCategory) -> f32 {
+    use halo_core_types::DeviceCategory as Cat;
+    match cat {
+        Cat::CaseFans | Cat::AioCooler => 1.35,
+        Cat::Ram => 1.75,
+        Cat::Gpu => 1.85,
+        Cat::Motherboard => 1.25,
+        Cat::LedStrip => 1.5,
+        Cat::Keyboard => 1.75,
+        Cat::Mouse => 1.35,
+        Cat::Headset => 1.3,
+        Cat::DeskMat => 2.0,
+        Cat::Other => 1.2,
+    }
+}
+
+fn is_peripheral_category(cat: halo_core_types::DeviceCategory) -> bool {
+    use halo_core_types::DeviceCategory as Cat;
+    matches!(
+        cat,
+        Cat::Keyboard | Cat::Mouse | Cat::Headset | Cat::DeskMat
+    )
+}
+
+/// Arrange Casing and Peripheral channels into realistic visual proportions so
+/// gradients sweep across multi-LED GPUs, RAM, fans, and keyboards out of the box.
+fn apply_smart_default_layout(defaults: &mut [Channel]) {
+    use halo_core_types::DeviceCategory as Cat;
+    let mut casing_indices = Vec::new();
+    let mut peripheral_indices = Vec::new();
+    for (idx, ch) in defaults.iter_mut().enumerate() {
+        ch.mapping.scale = smart_default_scale(ch.mapping.category);
+        if is_peripheral_category(ch.mapping.category) {
+            peripheral_indices.push(idx);
+        } else {
+            casing_indices.push(idx);
+        }
+    }
+
+    // Group counters inside Casing so multiple units of the same kind fan out cleanly.
+    let mut fans_seen = 0usize;
+    let mut ram_seen = 0usize;
+    let mut gpu_seen = 0usize;
+    let mut mobo_seen = 0usize;
+    let mut strip_seen = 0usize;
+    for &idx in &casing_indices {
+        let ch = &mut defaults[idx];
+        ch.mapping.position = match ch.mapping.category {
+            Cat::CaseFans | Cat::AioCooler => {
+                let n = fans_seen;
+                fans_seen += 1;
+                Point2D {
+                    x: (0.24 + (n as f32) * 0.22).min(0.84),
+                    y: 0.28,
+                }
+            }
+            Cat::Ram => {
+                let n = ram_seen;
+                ram_seen += 1;
+                Point2D {
+                    x: (0.56 + (n as f32) * 0.065).min(0.84),
+                    y: 0.30,
+                }
+            }
+            Cat::Motherboard => {
+                let n = mobo_seen;
+                mobo_seen += 1;
+                Point2D {
+                    x: (0.78 - (n as f32) * 0.12).max(0.20),
+                    y: 0.30,
+                }
+            }
+            Cat::Gpu => {
+                let n = gpu_seen;
+                gpu_seen += 1;
+                Point2D {
+                    x: 0.50,
+                    y: (0.70 + (n as f32) * 0.14).min(0.88),
+                }
+            }
+            Cat::LedStrip | Cat::Other => {
+                let n = strip_seen;
+                strip_seen += 1;
+                Point2D {
+                    x: if ch.mapping.hidden {
+                        0.50
+                    } else {
+                        (0.25 + (n as f32) * 0.26).min(0.84)
+                    },
+                    y: 0.87,
+                }
+            }
+            _ => Point2D { x: 0.50, y: 0.50 },
+        };
+    }
+
+    let mut kb_seen = 0usize;
+    let mut mouse_seen = 0usize;
+    let mut headset_seen = 0usize;
+    let mut mat_seen = 0usize;
+    for &idx in &peripheral_indices {
+        let ch = &mut defaults[idx];
+        ch.mapping.position = match ch.mapping.category {
+            Cat::Keyboard => {
+                let n = kb_seen;
+                kb_seen += 1;
+                Point2D {
+                    x: 0.41,
+                    y: (0.56 + (n as f32) * 0.22).min(0.85),
+                }
+            }
+            Cat::Mouse => {
+                let n = mouse_seen;
+                mouse_seen += 1;
+                Point2D {
+                    x: 0.79,
+                    y: (0.58 + (n as f32) * 0.20).min(0.85),
+                }
+            }
+            Cat::Headset => {
+                let n = headset_seen;
+                headset_seen += 1;
+                Point2D {
+                    x: (0.18 + (n as f32) * 0.20).min(0.82),
+                    y: 0.24,
+                }
+            }
+            Cat::DeskMat => {
+                let n = mat_seen;
+                mat_seen += 1;
+                Point2D {
+                    x: 0.50,
+                    y: (0.58 + (n as f32) * 0.18).min(0.86),
+                }
+            }
+            _ => Point2D { x: 0.50, y: 0.50 },
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,7 +1683,10 @@ mod tests {
     fn quit_resolves_overrides_and_honors_opt_out_static_and_blackout() {
         use halo_core_types::{DeviceOverride, EffectSpec};
         let mut cfg = HaloConfig {
-            active_effect: EffectSpec::RainbowCycle { speed: 1. },
+            active_effect: EffectSpec::RainbowCycle {
+                speed: 1.,
+                palette: None,
+            },
             brightness: 0.8,
             ..Default::default()
         };
@@ -1126,6 +1709,10 @@ mod tests {
         assert_eq!(scene(&rig).unwrap().brightness, 0.4);
         cfg.device_overrides.get_mut(key).unwrap().effect_override = Some(EffectSpec::CustomLeds {
             per_led_colors: vec![Color::WHITE],
+            animation: Default::default(),
+            motion: Default::default(),
+            speed: 1.0,
+            sensitivity: 1.0,
         });
         rig.apply(cfg.clone());
         assert!(scene(&rig).is_none());
@@ -1162,6 +1749,10 @@ mod tests {
             DeviceOverride {
                 effect_override: Some(EffectSpec::CustomLeds {
                     per_led_colors: vec![Color::BLACK; 12],
+                    animation: Default::default(),
+                    motion: Default::default(),
+                    speed: 1.0,
+                    sensitivity: 1.0,
                 }),
                 ..Default::default()
             },
@@ -1394,5 +1985,226 @@ mod tests {
             assert_eq!(cat, Category::Other);
             assert!(!known);
         }
+    }
+
+    #[test]
+    fn slow_device_worker_never_stalls_fast_usb_hid_frames() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct MockDev {
+            desc: DeviceDescriptor,
+            delay: Duration,
+            writes: Arc<AtomicUsize>,
+        }
+        impl RgbDevice for MockDev {
+            fn descriptor(&self) -> &DeviceDescriptor {
+                &self.desc
+            }
+            fn write_channel(
+                &mut self,
+                _ch: usize,
+                _leds: &[Color],
+            ) -> Result<(), halo_core_types::DeviceError> {
+                if !self.delay.is_zero() {
+                    std::thread::sleep(self.delay);
+                }
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let slow_writes = Arc::new(AtomicUsize::new(0));
+        let fast_writes = Arc::new(AtomicUsize::new(0));
+        let make_desc = |id: &str, bus: DeviceBus| DeviceDescriptor {
+            is_webhid_peripheral: false,
+            default_sync_mode: DeviceSyncMode::FullDynamic,
+            id: id.into(),
+            vendor: "Test".into(),
+            model: id.into(),
+            bus,
+            requires_pawnio: false,
+            fully_supported: true,
+            channels: vec![ChannelInfo {
+                index: 0,
+                default_sync_mode: DeviceSyncMode::FullDynamic,
+                hardware_label: "Zone".into(),
+                default_led_count: 1,
+                max_led_count: 1,
+                resizable: false,
+                requires_user_mapping: false,
+            }],
+        };
+        let devs: Vec<Box<dyn RgbDevice>> = vec![
+            Box::new(MockDev {
+                desc: make_desc("slow-i2c", DeviceBus::NvapiI2c),
+                delay: Duration::from_millis(160),
+                writes: Arc::clone(&slow_writes),
+            }),
+            Box::new(MockDev {
+                desc: make_desc("fast-hid", DeviceBus::UsbHid),
+                delay: Duration::ZERO,
+                writes: Arc::clone(&fast_writes),
+            }),
+        ];
+        let mut rig = Lighting::from_devices(
+            HaloConfig {
+                active_effect: halo_core_types::EffectSpec::RainbowCycle {
+                    speed: 2.0,
+                    palette: None,
+                },
+                ..Default::default()
+            },
+            devs,
+        )
+        .unwrap();
+        rig.enable();
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        let mut max_dispatch = Duration::ZERO;
+        for i in 0..14 {
+            let t0 = Instant::now();
+            let plan = rig.render_plan(i as f64 * 0.1);
+            let res = Lighting::dispatch_plan(plan, &stop);
+            max_dispatch = max_dispatch.max(t0.elapsed());
+            rig.apply_outcomes(res);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        assert!(
+            max_dispatch < Duration::from_millis(25),
+            "dispatch stalled for {max_dispatch:?}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        let final_res = Lighting::dispatch_plan(rig.render_plan(1.5), &stop);
+        rig.apply_outcomes(final_res);
+        assert!(
+            fast_writes.load(Ordering::Relaxed) >= 8,
+            "fast HID writes ({}) stalled behind slow I2C writes ({})",
+            fast_writes.load(Ordering::Relaxed),
+            slow_writes.load(Ordering::Relaxed)
+        );
+        assert!(
+            slow_writes.load(Ordering::Relaxed) <= 3,
+            "slow device should coalesce frames while busy (got {})",
+            slow_writes.load(Ordering::Relaxed)
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        rig.finish_quit();
+    }
+
+    #[test]
+    fn smart_default_layout_gives_proportional_scales_and_separates_zones() {
+        let rig = Lighting::from_devices(HaloConfig::default(), vec![]).unwrap();
+        let ram = rig.channel("virtual::gskill-z5-neo-ddr5::0").unwrap();
+        let gpu = rig.channel("virtual::msi-rtx3080-suprim::0").unwrap();
+        let fans = rig.channel("virtual::gigabyte-x870-ite::0").unwrap();
+        let kb = rig.channel("virtual::drunkdeer-a75::0").unwrap();
+        assert!(fans.mapping.scale < 1.6);
+        assert!(gpu.mapping.scale > 1.5);
+        assert!(ram.mapping.scale > 1.4);
+        assert!(kb.mapping.scale > 1.4);
+        assert!((fans.mapping.position.x - ram.mapping.position.x).abs() > 0.15);
+    }
+
+    #[test]
+    fn per_device_color_calibration_applies_independently_without_mutating_intended_preview() {
+        struct CalMockDev {
+            desc: DeviceDescriptor,
+        }
+        impl RgbDevice for CalMockDev {
+            fn descriptor(&self) -> &DeviceDescriptor {
+                &self.desc
+            }
+            fn write_channel(
+                &mut self,
+                _ch: usize,
+                _leds: &[Color],
+            ) -> Result<(), halo_core_types::DeviceError> {
+                Ok(())
+            }
+        }
+        let make_dev = |id: &str, mode: DeviceSyncMode| -> Box<dyn RgbDevice> {
+            Box::new(CalMockDev {
+                desc: DeviceDescriptor {
+                    is_webhid_peripheral: mode == DeviceSyncMode::StaticOnly,
+                    default_sync_mode: mode,
+                    id: id.into(),
+                    vendor: "Test".into(),
+                    model: id.into(),
+                    bus: DeviceBus::UsbHid,
+                    requires_pawnio: false,
+                    fully_supported: true,
+                    channels: vec![ChannelInfo {
+                        index: 0,
+                        default_sync_mode: mode,
+                        hardware_label: "Zone".into(),
+                        default_led_count: 1,
+                        max_led_count: 1,
+                        resizable: false,
+                        requires_user_mapping: false,
+                    }],
+                },
+            })
+        };
+        let mut cfg = HaloConfig {
+            active_effect: halo_core_types::EffectSpec::SolidColor,
+            primary_color: Color::new(200, 100, 240),
+            ..Default::default()
+        };
+        cfg.color_calibrations.insert(
+            "fan-a::0".into(),
+            halo_core_types::ColorCalibration {
+                r: 1.0,
+                g: 0.8,
+                b: 0.5,
+            },
+        );
+        let mut rig = Lighting::from_devices(
+            cfg,
+            vec![
+                make_dev("fan-a", DeviceSyncMode::StaticOnly),
+                make_dev("gpu-b", DeviceSyncMode::StaticOnly),
+            ],
+        )
+        .unwrap();
+        rig.enable();
+        let stop = AtomicBool::new(false);
+        let plan = rig.render_plan(0.0);
+        let writes = plan.planned_writes();
+        let fan_write = writes.iter().find(|w| w.0 == "fan-a").unwrap().2.unwrap();
+        let gpu_write = writes.iter().find(|w| w.0 == "gpu-b").unwrap().2.unwrap();
+        assert_eq!(fan_write[0], Color::new(200, 80, 120));
+        assert_eq!(gpu_write[0], Color::new(200, 100, 240));
+
+        let res = Lighting::write_plan(plan, &stop);
+        rig.apply_outcomes(res);
+        // UI preview / static_colors must retain intended uncalibrated colors (no double-calibration).
+        let statics = rig.static_colors();
+        assert_eq!(statics.get("fan-a::0"), Some(&Color::new(200, 100, 240)));
+        assert_eq!(statics.get("gpu-b::0"), Some(&Color::new(200, 100, 240)));
+
+        // Calibration preview mode overrides scene temporarily with solid reference color + per-device calibration.
+        rig.set_calibration_preview(Some(Color::new(160, 50, 200)));
+        let cal_plan = rig.render_plan(0.1);
+        let cal_writes = cal_plan.planned_writes();
+        assert_eq!(
+            cal_writes
+                .iter()
+                .find(|w| w.0 == "fan-a")
+                .unwrap()
+                .2
+                .unwrap()[0],
+            Color::new(160, 40, 100)
+        );
+        assert_eq!(
+            cal_writes
+                .iter()
+                .find(|w| w.0 == "gpu-b")
+                .unwrap()
+                .2
+                .unwrap()[0],
+            Color::new(160, 50, 200)
+        );
+        rig.set_calibration_preview(None);
+        rig.finish_quit();
     }
 }

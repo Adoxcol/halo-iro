@@ -1,8 +1,8 @@
 import {autoCount, toggleCount} from '../ledCount';
 import React, {useEffect, useRef, useState} from 'react';
-import {Keyboard, Mouse, Fan, Cpu, MemoryStick, CircuitBoard, Headphones, Cable, Square, Box, Droplets, EyeOff, ScanLine, Check} from 'lucide-react';
-import type {ChannelMapping as Channel, DeviceSyncMode, DeviceCategory, DeviceTemplate, EffectKind} from '../types';
-import {effects, type HaloConfig} from '../settings';
+import {Keyboard, Mouse, Fan, Cpu, MemoryStick, CircuitBoard, Headphones, Cable, Square, Box, Droplets, EyeOff, Lock, ScanLine, Check, Unlock} from 'lucide-react';
+import type {ChannelMapping as Channel, CustomAnimationMode, CustomCycleMotion, DeviceSyncMode, DeviceCategory, DeviceTemplate, EffectKind} from '../types';
+import {effects, type Effect, type HaloConfig} from '../settings';
 
 export const keyOf = (d:Channel) => d.device_id + '::' + d.channel_index;
 export const label = (d:Channel) => d.nickname?.trim() || d.auto_nickname || 'Lighting device';
@@ -13,13 +13,92 @@ export const categories: Record<DeviceCategory, [string, typeof Keyboard, Device
   headset:['Headset',Headphones,'custom_zone'], desk_mat:['Desk Mat',Square,'custom_zone'], other:['Other',Box,'custom_zone'],
 };
 export const effectLabels: Partial<Record<EffectKind,string>> = {
-  custom_leds:'Custom LEDs',rainbow_cycle:'RGB',music:'Music',pastel_diffusion:'Pastel Diffusion',spectrum_wave:'Spectrum Wave',breathing_halo:'Breathing Halo',
-  solid_color:'Solid Color',aurora_drift:'Aurora Drift',warm_candle:'Warm Candle',ambient_screen:'Ambient Screen',
+  custom_leds:'Custom',halo_iro:'halo-iro',halo_iro_v2:'halo-iro v2',rainbow_cycle:'RGB',music:'Music',pastel_diffusion:'Pastel Diffusion',spectrum_wave:'Spectrum Wave',breathing_halo:'Breathing Halo',
+  solid_color:'Solid Color',aurora_drift:'Aurora Drift',warm_candle:'Warm Candle',starlight:'Starlight',color_shift:'Color Shift',ambient_screen:'Ambient Screen',
+  neon_shift:'Neon Shift',plasma_flow:'Plasma Flow',fire_ember:'Fire Ember',digital_rain:'Digital Rain',
 };
+
+export function supportsCustomMotionPicker(d?: Pick<Channel, 'category' | 'template'>): 'ram' | 'selectable' | 'none' {
+  if (!d) return 'none';
+  if (d.category === 'ram' || d.template === 'ram_stick') return 'ram';
+  if (['case_fans', 'aio_cooler', 'gpu'].includes(d.category ?? '') || ['case_fan', 'mirrored_fan_hub', 'aio_pump', 'gpu'].includes(d.template)) {
+    return 'selectable';
+  }
+  return 'none';
+}
+
+export function CustomModeControls({
+  device,
+  spec,
+  onChange,
+  compact = false,
+}: {
+  device?: Channel;
+  spec: Extract<Effect, {kind: 'custom_leds'}>;
+  onChange: (next: Extract<Effect, {kind: 'custom_leds'}>) => void;
+  compact?: boolean;
+}) {
+  const anim = spec.animation ?? 'static';
+  const motionSupport = supportsCustomMotionPicker(device);
+  const effectiveMotion: CustomCycleMotion = motionSupport === 'ram'
+    ? 'top_to_bottom'
+    : (spec.motion === 'circular' || spec.motion === 'top_to_bottom')
+      ? spec.motion
+      : (motionSupport === 'selectable' ? 'circular' : 'top_to_bottom');
+  const speed = spec.speed ?? 1;
+  const sensitivity = spec.sensitivity ?? 1;
+
+  return <div className={'hi-custom-controls' + (compact ? ' compact' : '')}>
+    <div className="hi-pill-group" role="group" aria-label="Custom animation mode">
+      {([
+        ['static', 'Static', 'Hold painted LED layout as-is'],
+        ['breathing', 'Breathing', 'Breathe softly over painted colors'],
+        ['cycle', 'Cycle', 'Animate painted colors across LEDs'],
+        ['music_reactive', 'Music', 'React to system audio over painted colors'],
+      ] as [CustomAnimationMode, string, string][]).map(([id, text, hint]) => (
+        <button key={id} type="button" className="sync-chip" aria-pressed={anim === id} title={hint}
+          onClick={() => onChange({ ...spec, animation: id })}>
+          {text}
+        </button>
+      ))}
+    </div>
+    {anim === 'cycle' && motionSupport === 'ram' && (
+      <span className="hi-badge" title="Memory sticks animate their painted colors from top to bottom">
+        Cycle: Top → Bottom
+      </span>
+    )}
+    {anim === 'cycle' && motionSupport === 'selectable' && (
+      <div className="hi-pill-group" role="group" aria-label="Cycle motion">
+        <button type="button" className="sync-chip" aria-pressed={effectiveMotion === 'circular'}
+          title="Rotate painted colors continuously around the component"
+          onClick={() => onChange({ ...spec, motion: 'circular' })}>
+          Circular
+        </button>
+        <button type="button" className="sync-chip" aria-pressed={effectiveMotion === 'top_to_bottom'}
+          title="Sweep painted colors smoothly from top to bottom"
+          onClick={() => onChange({ ...spec, motion: 'top_to_bottom' })}>
+          Top → Bottom
+        </button>
+      </div>
+    )}
+    {(anim === 'breathing' || anim === 'cycle') && (
+      <Slider title="Animation speed" min={0.1} max={3} step={0.05} value={speed}
+        format={n => n.toFixed(2) + '×'}
+        live={n => onChange({ ...spec, speed: n })}
+        commit={n => onChange({ ...spec, speed: n })} />
+    )}
+    {anim === 'music_reactive' && (
+      <Slider title="Audio sensitivity" min={0.1} max={3} step={0.05} value={sensitivity}
+        format={n => n.toFixed(2) + '×'}
+        live={n => onChange({ ...spec, sensitivity: n })}
+        commit={n => onChange({ ...spec, sensitivity: n })} />
+    )}
+  </div>;
+}
 
 export function DeviceIcon({device}:{device:Channel}) {
   const Icon=categories[device.category??'other'][1];
-  return <Icon size={17} strokeWidth={1.65} className="shrink-0"/>;
+  return <Icon size={17} strokeWidth={1.5} className="shrink-0"/>;
 }
 
 export type Props = {
@@ -31,6 +110,7 @@ export type Props = {
   mode:(d:Channel,m:DeviceSyncMode)=>void;
   identify:(d:Channel)=>void;
   hide:(d:Channel)=>void;
+  lock:(d:Channel,locked?:boolean)=>void;
   resetDefaults:(d:Channel)=>void;
   override:(d:Channel,values:Record<string,unknown>)=>void;
   spotlight:(d?:Channel)=>void;
@@ -67,39 +147,63 @@ export function Fields({p,d,setup=false,identifying=false}:{p:Props;d:Channel;se
   const manual=countDraft!==null||!!d.led_count_calibrated;
   const [name,setName]=useState(d.nickname??'');
   useEffect(()=>setName(d.nickname??''),[d.nickname]);
+  const locked=!!d.locked;
   const ov=p.config?.device_overrides?.[keyOf(d)];
   const recommended=d.is_webhid_peripheral;
   const mode=d.sync_mode??d.default_sync_mode??'full_dynamic';
+  const infoHint=`${categories[d.category??'other'][0]} · ${d.led_count} LEDs · ${d.mirrored_copies}× output · ${d.bus}`;
+  const customSpec = ov?.effect_override?.kind === 'custom_leds' ? ov.effect_override : null;
   function rename(){
+    if(locked)return;
     const nickname=name.trim()||null;
     if(nickname!==(d.nickname??null)) p.save({...d,nickname});
   }
-  const syncOptions=(<fieldset className="space-y-1">
-      <legend className="mb-1 font-medium" title={recommended?'This device may save colors to its onboard profile. Static Only prevents repeated animation writes.':undefined}>Sync Mode</legend>
+  const syncTooltip = recommended
+    ? 'This WebHID device may store colors in an onboard profile. Static Only reduces repeated writes and flicker.'
+    : 'Enable Static Only for WebHID peripherals or any device that flickers.';
+  const syncOptions=(<fieldset className="space-y-1.5" title={syncTooltip}>
+      <legend className="mb-1 font-medium text-xs opacity-80">Sync Mode</legend>
       {(recommended?['static_only','full_dynamic'] as const:['full_dynamic','static_only'] as const).map(m=>
-        <button className="hi-option" key={m} aria-pressed={mode===m} onClick={()=>p.mode(d,m)}>
-          <span>{m==='static_only' ? (recommended && setup?'Static Only (Recommended — Anti-Flicker & Flash-Safe)':'Static Only — Anti-Flicker') : (recommended?'Full Animation (Experimental)':'Full Animation')}</span>
+        <button className="hi-option" key={m} aria-pressed={mode===m} title={syncTooltip} onClick={()=>p.mode(d,m)}>
+          <span>{m==='static_only' ? (recommended && setup?'Static Only (Recommended)':'Static Only') : 'Full Animation'}</span>
           {mode===m&&<Check size={14} className="shrink-0"/>}
         </button>)}
-      {!setup&&d.device_id.startsWith('qmk-via-')&&<p className="hi-note">If LEDs stay dark, press your keyboard's backlight toggle key once.</p>}
-      <p className="hi-note">{recommended?'This WebHID device may store colors in an onboard profile. Static Only reduces repeated writes and flicker while following scene color, brightness and lock state.':'Enable Static Only for WebHID peripherals or any device that flickers.'}</p>
     </fieldset>);
-  return <div className="hi-fields">
-    {!setup&&<h4>Device info</h4>}
-    <label>Nickname<input type="text" maxLength={60} placeholder={d.auto_nickname} value={name}
-      onChange={e=>setName(e.target.value)} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur()}} onBlur={rename}/></label>
-    <label>Category<select value={d.category??'other'} onChange={e=>{
-      const category=e.target.value as DeviceCategory;
-      p.save({...d,category,template:categories[category][2],
-        led_count:d.led_count_calibrated?d.led_count:autoCount(d,category)});
-    }}>{Object.entries(categories).map(([value,[text]])=><option key={value} value={value}>{text}</option>)}</select></label>
-    <div className="flex flex-wrap gap-2">
-      <button className="hi-action" onClick={()=>p.identify(d)}><ScanLine size={14}/>{setup?'Spotlight':identifying?'Stop identifying':'Identify (Pulse)'}</button>
-      <button className="hi-action" onClick={()=>p.hide(d)}><EyeOff size={14}/>{setup?'Hide / Not Connected':'Hide Device'}</button>
+  return <div className="hi-fields" title={!setup ? infoHint : undefined}>
+    <div className="flex flex-wrap items-center gap-2">
+      <button className="hi-action" title={infoHint} onClick={()=>p.identify(d)}><ScanLine size={14}/>{setup?'Spotlight':identifying?'Stop':'Identify'}</button>
+      {!setup&&<button className="hi-action" aria-pressed={locked} title={locked?'Unlock position, effect, and settings':'Lock device to prevent accidental edits'} onClick={()=>p.lock(d,!locked)}>{locked?<Lock size={14}/>:<Unlock size={14}/>}{locked?'Unlock':'Lock'}</button>}
     </div>
-    {setup&&syncOptions}
-    {d.resizable ? <>
-      <div className="flex gap-2 items-center">
+    <fieldset disabled={locked&&!setup} className="hi-lock-group">
+    {!setup && <>
+      <Slider title="Device brightness" min={0} max={1} step={0.01} value={ov?.brightness_override??1} format={n=>Math.round(n*100)+'%'} commit={n=>p.override(d,{brightness_override:n})}/>
+      <label>Device effect<select aria-label="Device effect" value={ov?.effect_override?.kind==='static_color'?'solid_color':ov?.effect_override?.kind??''}
+        onChange={e=>{
+          const kind=e.target.value as EffectKind|'';
+          if(!kind){p.override(d,{effect_override:null,color_override:null});return}
+          const next=kind==='custom_leds'
+            ? (customSpec ?? {kind:'custom_leds',per_led_colors:Array(d.led_count).fill(p.config?.primary_color??{r:182,g:122,b:255}),animation:'static',motion:'auto',speed:1,sensitivity:1})
+            : effects[kind];
+          p.override(d,{effect_override:next,color_override:null});
+        }}>
+        <option value="">Follow scene</option>
+        {Object.entries(effectLabels).map(([id,text])=><option key={id} value={id}>{text}</option>)}
+      </select></label>
+      {customSpec && !ov?.color_override && (
+        <CustomModeControls device={d} spec={customSpec} compact
+          onChange={next => p.override(d, { effect_override: next, color_override: null })} />
+      )}
+    </>}
+    {setup && <>
+      <label>Nickname<input type="text" maxLength={60} placeholder={d.auto_nickname} value={name}
+        onChange={e=>setName(e.target.value)} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur()}} onBlur={rename}/></label>
+      <label>Category<select value={d.category??'other'} onChange={e=>{
+        const category=e.target.value as DeviceCategory;
+        p.save({...d,category,template:categories[category][2],
+          led_count:d.led_count_calibrated?d.led_count:autoCount(d,category)});
+      }}>{Object.entries(categories).map(([value,[text]])=><option key={value} value={value}>{text}</option>)}</select></label>
+      {syncOptions}
+      {d.resizable && <div className="flex gap-2 items-center">
         <div className="flex-1 min-w-0">
           <Slider title="LED count" value={d.led_count} min={1} max={d.max_led_count??120}
             live={n=>{setCountDraft(n);p.calibrate(d,n)}} commit={led_count=>{
@@ -108,34 +212,52 @@ export function Fields({p,d,setup=false,identifying=false}:{p:Props;d:Channel;se
         </div>
         <button type="button" className="hi-action" aria-pressed={!manual}
           title={manual?'Use '+autoCount(d)+' LEDs from '+(d.reported_led_count?'hardware':'the category'):'Keep this count and switch to manual'}
-          onClick={()=>{
-            if(!setup)p.spotlight();
-            setCountDraft(null);
-            p.save(toggleCount(d,manual));
-          }}>Auto</button>
-      </div>
-      <p className="hi-note">Drag until the last LED is red. Count one fan on a mirrored hub.</p>
-      <Slider title="Mirrored copies" value={d.mirrored_copies} min={1} max={32} commit={mirrored_copies=>p.save({...d,mirrored_copies})}/>
-    </> : <div className="hi-note">{d.led_count} LEDs · {d.mirrored_copies}× output</div>}
-    {!setup&&<><h4>Sync &amp; effect</h4>{syncOptions}</>}
-    {!setup && <>
-      <Slider title="Device brightness" min={0} max={1} step={0.01} value={ov?.brightness_override??1} format={n=>Math.round(n*100)+'%'} commit={n=>p.override(d,{brightness_override:n})}/>
-      <label>Device effect<select aria-label="Device effect" value={ov?.effect_override?.kind==='static_color'?'solid_color':ov?.effect_override?.kind??''}
-        onChange={e=>p.override(d,{effect_override:e.target.value?effects[e.target.value as EffectKind]:null,color_override:null})}>
-        <option value="">Follow scene</option>
-        {Object.entries(effectLabels).map(([id,text])=><option key={id} value={id}>{text}</option>)}
-      </select></label>
-      <h4>Per-LED &amp; color</h4>
-      {ov?.effect_override?.kind==='custom_leds'&&!ov.color_override?
-        <p className="hi-note">Paint individual lights in Device Studio. Choose Follow scene to remove the painting.</p>:
-        <DeviceColor key={JSON.stringify(ov?.color_override)} p={p} d={d}/>}
-      <button className="hi-action" onClick={()=>p.override(d,{effect_override:null,color_override:null,brightness_override:null})}>Use scene settings</button>
-      <details className="placement"><summary>Canvas scale &amp; rotation</summary>
-      <Slider title="Scale" min={0.3} max={3} step={0.05} value={d.scale??1} format={n=>n.toFixed(2)+'×'} commit={scale=>p.save({...d,scale})}/>
-      <Slider title="Rotation" min={-180} max={180} value={d.rotation_deg??0} format={n=>n+'°'} commit={rotation_deg=>p.save({...d,rotation_deg})}/>
-      </details>
-      <button type="button" disabled={p.busy} className="hi-action" onClick={()=>p.resetDefaults(d)}>Reset device to defaults</button>
+          onClick={()=>{setCountDraft(null);p.save(toggleCount(d,manual));}}>Auto</button>
+      </div>}
+      <button className="hi-action" onClick={()=>p.hide(d)}><EyeOff size={14}/>Hide / Not Connected</button>
     </>}
+    {!setup && <>
+      <details className="placement">
+        <summary title="Nickname, category, sync mode, and LED count">Device details &amp; sync</summary>
+        <label>Nickname<input type="text" maxLength={60} placeholder={d.auto_nickname} value={name}
+          onChange={e=>setName(e.target.value)} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur()}} onBlur={rename}/></label>
+        <label>Category<select value={d.category??'other'} onChange={e=>{
+          const category=e.target.value as DeviceCategory;
+          p.save({...d,category,template:categories[category][2],
+            led_count:d.led_count_calibrated?d.led_count:autoCount(d,category)});
+        }}>{Object.entries(categories).map(([value,[text]])=><option key={value} value={value}>{text}</option>)}</select></label>
+        {syncOptions}
+        {d.resizable && <>
+          <div className="flex gap-2 items-center" title="Drag until the last LED turns red. Count one fan on a mirrored hub.">
+            <div className="flex-1 min-w-0">
+              <Slider title="LED count" value={d.led_count} min={1} max={d.max_led_count??120}
+                live={n=>{setCountDraft(n);p.calibrate(d,n)}} commit={led_count=>{
+                  setCountDraft(null);p.save({...d,led_count,led_count_calibrated:true});
+                }}/>
+            </div>
+            <button type="button" className="hi-action" aria-pressed={!manual}
+              title={manual?'Use '+autoCount(d)+' LEDs':'Keep manual count'}
+              onClick={()=>{p.spotlight();setCountDraft(null);p.save(toggleCount(d,manual));}}>Auto</button>
+          </div>
+          <Slider title="Mirrored copies" value={d.mirrored_copies} min={1} max={32} commit={mirrored_copies=>p.save({...d,mirrored_copies})}/>
+        </>}
+        <button className="hi-action" onClick={()=>p.hide(d)}><EyeOff size={14}/>Hide Device</button>
+      </details>
+      <details className="placement">
+        <summary title="Solid per-device color override or reset overrides">Color &amp; reset</summary>
+        {ov?.effect_override?.kind!=='custom_leds' && <DeviceColor key={JSON.stringify(ov?.color_override)} p={p} d={d}/>}
+        <div className="flex flex-wrap gap-2">
+          <button className="hi-action" onClick={()=>p.override(d,{effect_override:null,color_override:null,brightness_override:null})}>Use scene settings</button>
+          <button type="button" disabled={p.busy} className="hi-action" onClick={()=>p.resetDefaults(d)}>Reset defaults</button>
+        </div>
+      </details>
+      <details className="placement">
+        <summary>Canvas scale &amp; rotation</summary>
+        <Slider title="Scale" min={0.3} max={3} step={0.05} value={d.scale??1} format={n=>n.toFixed(2)+'×'} commit={scale=>p.save({...d,scale})}/>
+        <Slider title="Rotation" min={-180} max={180} value={d.rotation_deg??0} format={n=>n+'°'} commit={rotation_deg=>p.save({...d,rotation_deg})}/>
+      </details>
+    </>}
+    </fieldset>
   </div>
 }
 
@@ -158,12 +280,12 @@ function DeviceColor({p,d}:{p:Props;d:Channel}){
 
 export function Inspector(p:Props){
   const d=p.selected;
-  return <aside className="frosted-panel hi-inspector rounded-xl p-4 border border-white/70 dark:border-white/10">
-    <h3 className="font-display text-base">Selected device</h3>
+  return <aside className="frosted-panel hi-inspector rounded-xl p-5">
+    <h3 className="hi-subhead font-display">Selected device</h3>
     {d ? <>
       <div className="flex items-center gap-2 my-3"><DeviceIcon device={d}/>
-      <select aria-label="Select a device" value={keyOf(d)} onChange={e=>{const next=p.devices.find(c=>keyOf(c)===e.target.value);if(next)p.select(next)}}>
-        {p.devices.map(c=><option key={keyOf(c)} value={keyOf(c)}>{label(c)}</option>)}
+      <select className="flex-1 min-w-0 !mt-0" aria-label="Select a device" value={keyOf(d)} onChange={e=>{const next=p.devices.find(c=>keyOf(c)===e.target.value);if(next)p.select(next)}}>
+        {p.devices.map(c=><option key={keyOf(c)} value={keyOf(c)}>{label(c)}{c.locked?' (Locked)':''}</option>)}
       </select></div>
       <Fields key={keyOf(d)} d={d} p={p}/>
     </>:<p className="hi-note my-3">Select a device on the canvas or restore a hidden device in Settings.</p>}
@@ -179,7 +301,7 @@ export function SetupWizard({panel:p,close,finish,error,offerRam,admin,restart,c
   const working=p.busy||Boolean(installStep);
   const [focus,setFocus]=useState('');
   const dialog=useRef<HTMLDialogElement>(null);
-  useEffect(()=>{const el=dialog.current;el?.showModal();return ()=>el?.close()},[]);
+  useEffect(()=>{const el=dialog.current;if(el&&!el.open)el.showModal();return ()=>{if(el?.open)el.close()}},[]);
   const list=p.devices.filter(d=>step===2 || Boolean(d.auto_classified)===(step===0));
   const chosen=list.find(d=>keyOf(d)===focus);
   function move(to:number){p.spotlight();setFocus('');setStep(to)}
@@ -212,7 +334,7 @@ export function SetupWizard({panel:p,close,finish,error,offerRam,admin,restart,c
           if(step===2){move(d.auto_classified?0:1)}
           setFocus(keyOf(d));p.select(d);p.spotlight(d)
         }}>
-          <DeviceIcon device={d}/><span className="min-w-0 flex-1 text-left"><strong className="block truncate font-medium">{label(d)}</strong>
+          <DeviceIcon device={d}/><span className="min-w-0 flex-1 text-left"><span className="block truncate">{label(d)}</span>
           <small>{categories[d.category??'other'][0]} · {d.led_count} LEDs · {(d.sync_mode??d.default_sync_mode)==='static_only'?'Static Only':'Full Animation'}</small></span>
         </button>)}
         {!list.length&&<p className="hi-note">No visible channels in this group.</p>}

@@ -41,6 +41,17 @@ impl<B: EneBus> EneRamDriver<B> {
         if !(0x70..=0x76).contains(&addr) {
             return Ok(None);
         }
+        Self::probe_verified(bus, addr, false)
+    }
+
+    fn probe_motherboard(bus: Arc<B>, addr: u8) -> Result<Option<Self>, PawnIoError> {
+        if !matches!(addr, 0x40 | 0x4e | 0x4f) {
+            return Ok(None);
+        }
+        Self::probe_verified(bus, addr, true)
+    }
+
+    fn probe_verified(bus: Arc<B>, addr: u8, is_mobo: bool) -> Result<Option<Self>, PawnIoError> {
         let g = bus.lock()?;
         for n in 0..16 {
             match bus.read(&g, addr, 0xa0 + n) {
@@ -70,11 +81,29 @@ impl<B: EneBus> EneRamDriver<B> {
         let Some((base, limit)) = crate::registry::ene_layout(name) else {
             return Ok(None);
         };
-        let count = register(0x1c02)? as usize;
+        let count_reg = if name.starts_with("AUMA0-E6K5-0107")
+            || name.starts_with("AUMA0-E6K5-11")
+            || name == "AUMA0-E6K5-0008"
+        {
+            0x1c03
+        } else {
+            0x1c02
+        };
+        let count = register(count_reg)? as usize;
         if !(1..=limit).contains(&count) {
             return Ok(None);
         }
         drop(g);
+        let id = if is_mobo {
+            format!("ene-board-{addr:02x}")
+        } else {
+            format!("ene-ram-{addr:02x}")
+        };
+        let label = if is_mobo {
+            format!("Aura SMBus Header 0x{addr:02X}")
+        } else {
+            format!("DIMM light bar 0x{addr:02X}")
+        };
         Ok(Some(Self {
             bus,
             addr,
@@ -84,8 +113,8 @@ impl<B: EneBus> EneRamDriver<B> {
             descriptor: DeviceDescriptor {
                 is_webhid_peripheral: false,
                 default_sync_mode: halo_core_types::DeviceSyncMode::FullDynamic,
-                id: format!("ene-ram-{addr:02x}"),
-                vendor: "ENE".into(),
+                id,
+                vendor: if is_mobo { "ASUS" } else { "ENE" }.into(),
                 model: name.into(),
                 bus: DeviceBus::SmbusPawnIo,
                 requires_pawnio: true,
@@ -93,11 +122,11 @@ impl<B: EneBus> EneRamDriver<B> {
                 channels: vec![ChannelInfo {
                     default_sync_mode: halo_core_types::DeviceSyncMode::FullDynamic,
                     index: 0,
-                    hardware_label: format!("DIMM light bar 0x{addr:02X}"),
+                    hardware_label: label,
                     default_led_count: count,
                     max_led_count: count,
                     resizable: false,
-                    requires_user_mapping: false,
+                    requires_user_mapping: is_mobo,
                 }],
             },
         }))
@@ -208,22 +237,71 @@ pub fn discover(
     discover_configured(opted_in, log, true)
 }
 #[cfg(windows)]
+pub(crate) fn mainboard_manufacturer() -> String {
+    std::process::Command::new(r"C:\Windows\System32\reg.exe")
+        .args([
+            "query",
+            r"HKLM\HARDWARE\DESCRIPTION\System\BIOS",
+            "/v",
+            "BaseBoardManufacturer",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn is_asus_mainboard() -> bool {
+    let text = mainboard_manufacturer();
+    text.contains("asustek") || text.contains("asus")
+}
+
+#[cfg(windows)]
 pub fn discover_configured(
     opted_in: bool,
     diagnostics: &mut Vec<String>,
     experimental: bool,
 ) -> Result<Vec<Box<dyn RgbDevice>>, PawnIoError> {
-    let bus = Arc::new(halo_bus_pawnio::Controller::open(opted_in)?);
+    let buses = halo_bus_pawnio::Controller::open_all(opted_in)?;
     let mut devices: Vec<Box<dyn RgbDevice>> = Vec::new();
-    for addr in 0x70..=0x76 {
-        match EneRamDriver::probe(bus.clone(), addr) {
-            Ok(Some(d)) => devices.push(Box::new(d)),
-            Err(e) => diagnostics.push(format!("ENE {addr:#x}: {e}")),
-            _ => (),
+    let mut seen_ids = std::collections::HashSet::new();
+    let asus_board = is_asus_mainboard();
+    for raw_bus in buses {
+        diagnostics.push(format!("SMBus adapter: {}", raw_bus.label));
+        let bus = Arc::new(raw_bus);
+        for addr in 0x70..=0x76 {
+            match EneRamDriver::probe(bus.clone(), addr) {
+                Ok(Some(d)) => {
+                    if seen_ids.insert(d.descriptor().id.clone()) {
+                        devices.push(Box::new(d));
+                    }
+                }
+                Err(e) => diagnostics.push(format!("ENE {addr:#x}: {e}")),
+                _ => (),
+            }
         }
-    }
-    if experimental {
-        devices.extend(crate::dimms::discover(&bus, diagnostics));
+        if asus_board && experimental {
+            for addr in [0x40u8, 0x4e, 0x4f] {
+                match EneRamDriver::probe_motherboard(bus.clone(), addr) {
+                    Ok(Some(d)) => {
+                        if seen_ids.insert(d.descriptor().id.clone()) {
+                            devices.push(Box::new(d));
+                        }
+                    }
+                    Err(e) => diagnostics.push(format!("ASUS ENE {addr:#x}: {e}")),
+                    _ => (),
+                }
+            }
+        }
+        if experimental {
+            for d in crate::dimms::discover(&bus, diagnostics) {
+                if seen_ids.insert(d.descriptor().id.clone()) {
+                    devices.push(d);
+                }
+            }
+        }
     }
     diagnostics.extend(
         devices

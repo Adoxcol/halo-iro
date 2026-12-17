@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {clampFocus} from '../src/components/canvasBounds.ts';
 import {sizePreview} from '../src/components/previewSurface.ts';
 import assert from 'node:assert/strict';
 import {geometry,drawCase,drawLight} from '../src/components/hardware.ts';
@@ -70,4 +71,10 @@ test('Studio sizes only the bitmap and keeps geometry stable across HiDPI redraw
     }
     assert.equal(writes-before,2);
   }
+});
+
+test('canvas bounds lock keeps viewport centered at 100% and inside bounds when zoomed, while unlocked allows free pan',()=>{
+  assert.deepEqual(clampFocus({x:0,y:1},1,true),{x:0.5,y:0.5});
+  assert.deepEqual(clampFocus({x:0,y:1},2,true),{x:0.25,y:0.75});
+  assert.deepEqual(clampFocus({x:0,y:1},1,false),{x:0,y:1});
 });

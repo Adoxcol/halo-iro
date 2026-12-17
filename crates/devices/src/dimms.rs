@@ -49,12 +49,21 @@ enum Kind {
     Corsair(usize, bool),
     Ballistix,
     Fury(usize),
+    GigabyteFusion2(usize),
+    HyperX(u8),
+    PatriotViper(usize),
+    AsrockPolychromeSmbus(usize),
 }
 impl Kind {
     fn count(self) -> usize {
         match self {
             Self::Vengeance => 1,
-            Self::Corsair(n, _) | Self::Fury(n) => n,
+            Self::Corsair(n, _)
+            | Self::Fury(n)
+            | Self::GigabyteFusion2(n)
+            | Self::PatriotViper(n)
+            | Self::AsrockPolychromeSmbus(n) => n,
+            Self::HyperX(mask) => (mask.count_ones() as usize).max(1) * 5,
             Self::Ballistix => 8,
         }
     }
@@ -65,6 +74,10 @@ impl Kind {
             Self::Ballistix => ("Crucial", "Ballistix RGB"),
             Self::Fury(12) => ("Kingston", "Fury DDR5"),
             Self::Fury(_) => ("Kingston", "Fury DDR4"),
+            Self::GigabyteFusion2(_) => ("Gigabyte", "AORUS RGB Fusion 2 DRAM"),
+            Self::HyperX(_) => ("HyperX", "Predator / Fury RGB"),
+            Self::PatriotViper(_) => ("Patriot", "Viper RGB"),
+            Self::AsrockPolychromeSmbus(_) => ("ASRock", "Polychrome SMBus"),
         }
     }
 }
@@ -91,6 +104,40 @@ fn corsair_info(data: &[u8; 32], check: u8) -> Option<Kind> {
     }
 }
 fn identify(t: &Transaction) -> Result<Option<Kind>> {
+    if t.addr == 0x27 && (0x50..=0x53).any(|s| t.bus.is_ddr4_slot_populated(&t.guard, s)) {
+        if t.bus.dimm_probe_byte(&t.guard, 0x27).is_ok() {
+            let mut mask = 0u8;
+            for idx in 0..4u8 {
+                if t.bus.is_ddr4_slot_populated(&t.guard, 0x50 + idx) {
+                    mask |= 1 << idx;
+                }
+            }
+            if mask != 0 {
+                return Ok(Some(Kind::HyperX(mask)));
+            }
+        }
+        return Ok(None);
+    }
+    if t.addr == 0x77 && (0x50..=0x53).any(|s| t.bus.is_ddr4_slot_populated(&t.guard, s)) {
+        if t.bus.dimm_probe_byte(&t.guard, 0x77).is_ok() {
+            return Ok(Some(Kind::PatriotViper(5)));
+        }
+        return Ok(None);
+    }
+    if t.addr == 0x6a && crate::ene_ram::mainboard_manufacturer().contains("asrock") {
+        if let Ok(ver) = t.bus.asrock_read_block(&t.guard, 0x6a, 0x00) {
+            if ver.len() == 2 && matches!(ver[0], 1..=3) {
+                let zones = t
+                    .bus
+                    .asrock_read_block(&t.guard, 0x6a, 0x33)
+                    .map(|cfg| cfg.iter().take(6).map(|&v| v as usize).sum::<usize>())
+                    .unwrap_or(5)
+                    .clamp(1, 32);
+                return Ok(Some(Kind::AsrockPolychromeSmbus(zones)));
+            }
+        }
+        return Ok(None);
+    }
     if matches!(t.addr,0x39..=0x3c|0x20..=0x23) {
         for i in 0..16 {
             if t.get(0xa0 + i)? != i {
@@ -127,16 +174,23 @@ fn identify(t: &Transaction) -> Result<Option<Kind>> {
         return Ok(None);
     }
     // 58-5F are shared with other controllers. Require a read-only signature first.
-    for (i, v) in b"FURY".iter().enumerate() {
-        if t.high(1 + i as u8)? != *v {
-            return Ok(None);
+    let fury_ok = (0..4usize).all(|i| matches!(t.high(1 + i as u8), Ok(v) if v == b"FURY"[i]));
+    if fury_ok {
+        return Ok(match (t.addr, t.high(6)?) {
+            (0x58..=0x5f, 0x21 | 0x23) => Some(Kind::Fury(10)),
+            (0x60..=0x67, 0x10..=0x13 | 0x15) => Some(Kind::Fury(12)),
+            _ => None,
+        });
+    }
+    if t.addr == 0x67 {
+        t.set(0xe1, 0x01)?;
+        if t.bus.dimm_read(&t.guard, 0x67, 0xed, true)? == 0x3282
+            && t.bus.dimm_read(&t.guard, 0x67, 0xeb, true)? == 0x0800
+        {
+            return Ok(Some(Kind::GigabyteFusion2(5)));
         }
     }
-    Ok(match (t.addr, t.high(6)?) {
-        (0x58..=0x5f, 0x21 | 0x23) => Some(Kind::Fury(10)),
-        (0x60..=0x67, 0x10..=0x13 | 0x15) => Some(Kind::Fury(12)),
-        _ => None,
-    })
+    Ok(None)
 }
 fn stream(t: &Transaction, kind: Kind, colors: &[Color], initialize: bool) -> Result<()> {
     match kind {
@@ -191,6 +245,79 @@ fn stream(t: &Transaction, kind: Kind, colors: &[Color], initialize: bool) -> Re
             }
             Ok(())
         })?,
+        Kind::GigabyteFusion2(_) => {
+            for (led, c) in colors.iter().enumerate() {
+                let mut pkt = [0u8; 32];
+                pkt[0] = 1u8 << (led.min(5));
+                pkt[9] = 0x02; // pulse hack for per-LED direct
+                pkt[10] = 100;
+                pkt[12] = c.b;
+                pkt[13] = c.g;
+                pkt[14] = c.r;
+                pkt[16] = 1;
+                pkt[22] = 2;
+                pkt[29] = 1;
+                pkt[30] = 1;
+                let len = if initialize || led == 0 { 32 } else { 15 };
+                t.bus
+                    .dimm_write_fusion2_block(&t.guard, t.addr, 0x20, &pkt[..len])?;
+                t.set(0x28, 0x0f)?;
+            }
+        }
+        Kind::HyperX(mask) => {
+            t.set(0xe1, 0x01)?;
+            if initialize {
+                t.set(0xe5, 0x21)?;
+            }
+            let slot_bases = [0x11u8, 0x71, 0x41, 0xa1];
+            let mut offset = 0usize;
+            for (slot_idx, base) in slot_bases.iter().enumerate() {
+                if (mask & (1 << slot_idx)) == 0 {
+                    continue;
+                }
+                for led in 0..5usize {
+                    let c = colors[offset.min(colors.len().saturating_sub(1))];
+                    offset += 1;
+                    let r = base + (led as u8) * 3;
+                    t.set(r, c.r)?;
+                    t.set(r + 1, c.g)?;
+                    t.set(r + 2, c.b)?;
+                    t.set(base + 0x10 + (led as u8) * 3, 0x64)?;
+                }
+            }
+            t.set(0xe1, 0x02)?;
+            t.set(0xe1, 0x03)?;
+        }
+        Kind::PatriotViper(_) => {
+            t.bus
+                .viper_write(&t.guard, t.addr, 0xff, 0xff, 0xff, 0xff)?;
+            t.bus
+                .viper_write(&t.guard, t.addr, 0x01, 0x04, 0x00, 0x00)?;
+            if initialize {
+                t.bus
+                    .viper_write(&t.guard, t.addr, 0x03, 0x07, 0x00, 0x00)?;
+            }
+            for (led, c) in colors.iter().take(5).enumerate() {
+                t.bus
+                    .viper_write(&t.guard, t.addr, 0x30 + led as u8, c.r, c.b, c.g)?;
+            }
+            t.bus
+                .viper_write(&t.guard, t.addr, 0x35, 0x01, 0x00, 0x00)?;
+        }
+        Kind::AsrockPolychromeSmbus(_) => {
+            if initialize {
+                t.bus.asrock_write_block(&t.guard, t.addr, 0x30, &[0x11])?;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for (led, c) in colors.iter().enumerate() {
+                t.bus
+                    .asrock_write_block(&t.guard, t.addr, 0x31, &[led as u8])?;
+                std::thread::sleep(Duration::from_millis(1));
+                t.bus
+                    .asrock_write_block(&t.guard, t.addr, 0x34, &[c.r, c.g, c.b])?;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
     Ok(())
 }
@@ -239,7 +366,11 @@ impl RgbDevice for Dimm {
 }
 pub fn discover(bus: &Arc<Controller>, log: &mut Vec<String>) -> Vec<Box<dyn RgbDevice>> {
     let mut out: Vec<Box<dyn RgbDevice>> = vec![];
-    for addr in (0x18..=0x23).chain(0x39..=0x3c).chain(0x58..=0x67) {
+    for addr in (0x18..=0x23)
+        .chain([0x27u8, 0x6a, 0x77])
+        .chain(0x39..=0x3c)
+        .chain(0x58..=0x67)
+    {
         let Ok(guard) = BusGuard::acquire() else {
             log.push("SMBus mutex unavailable".into());
             break;

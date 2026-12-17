@@ -95,13 +95,46 @@ fn probe_hidpp(
     }
     Err(error("No verified HID++ fixed-color zone"))
 }
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
 enum Protocol {
     Razer,
+    RazerMatrix {
+        rows: usize,
+        cols: usize,
+    },
+    RazerArgb {
+        channels: usize,
+    },
     SteelSeries,
+    SteelSeriesZone {
+        report: [u8; 65],
+    },
+    WootingV3 {
+        led_count: usize,
+    },
     Logitech {
         feat: u8,
         func: u8,
         zones: Vec<(u8, u8)>,
+    },
+    SonyDualSense {
+        bluetooth: bool,
+    },
+    SonyDs4 {
+        bluetooth: bool,
     },
 }
 struct Device {
@@ -110,10 +143,24 @@ struct Device {
     descriptor: DeviceDescriptor,
 }
 fn candidate(vid: u16, pid: u16, iface: i32, page: u16, usage: u16) -> bool {
+    if (vid, pid) == (0x1532, 0x00bf) {
+        return false;
+    }
+    if (vid, pid) == (0x1532, 0x0f1f) {
+        return iface >= 0 && (page >= 0xff00 || page == 1);
+    }
+    if vid == 0x054c && matches!(pid, 0x0ce6 | 0x0df2 | 0x05c4 | 0x09cc | 0x0ba0) {
+        return page == 1 && (usage == 5 || usage == 4);
+    }
     if let Some(binding) = crate::registry::hid_binding(vid, pid, iface, page, usage) {
         if matches!(
             (vid, binding.6),
-            (0x1532, "DetectRazerControllers") | (0x046d, "DetectLogitechWired")
+            (0x1532, "DetectRazerControllers")
+                | (0x046d, "DetectLogitechWired")
+                | (0x31e3 | 0x03eb, "DetectWootingControllers")
+        ) || matches!(
+            (vid, binding.6),
+            (0x1038, name) if name.starts_with("DetectSteelSeries")
         ) {
             return true;
         }
@@ -142,55 +189,115 @@ fn open(api: &HidApi, d: &DeviceInfo) -> Result<Device, DeviceError> {
     {
         return Err(error("HID collection changed"));
     }
-    let (protocol, count) = match i.vendor_id() {
+    let (protocol, channels_override) = match i.vendor_id() {
         0x1532 => {
             let r = razer_exchange(&h, &chroma(0, 0x81, &[0, 0]))?;
             if r[9] == 0 || r[9] == 255 {
                 return Err(error("Invalid Chroma firmware"));
             }
-            (Protocol::Razer, 1)
+            if i.product_id() == 0x0f1f {
+                let channels: Vec<ChannelInfo> = (0..6)
+                    .map(|idx| ChannelInfo {
+                        default_sync_mode: halo_core_types::DeviceSyncMode::FullDynamic,
+                        index: idx,
+                        hardware_label: format!("ARGB Port {}", idx + 1),
+                        default_led_count: 15,
+                        max_led_count: 80,
+                        requires_user_mapping: true,
+                        resizable: true,
+                    })
+                    .collect();
+                (Protocol::RazerArgb { channels: 6 }, Some(channels))
+            } else if razer_exchange(&h, &chroma(0x0f, 0x82, &[0, 0])).is_ok() {
+                let mut chs = vec![ChannelInfo {
+                    default_sync_mode: halo_core_types::DeviceSyncMode::StaticOnly,
+                    index: 0,
+                    hardware_label: i.product_string().unwrap_or("Razer Matrix").to_string(),
+                    default_led_count: 24,
+                    max_led_count: 132,
+                    requires_user_mapping: false,
+                    resizable: false,
+                }];
+                (
+                    Protocol::RazerMatrix { rows: 6, cols: 22 },
+                    Some(std::mem::take(&mut chs)),
+                )
+            } else {
+                (Protocol::Razer, None)
+            }
         }
         0x1038 => {
-            output(&h, &[0, 0x10, 0])?;
-            let mut r = [0; 64];
-            if h.read_timeout(&mut r, 120).map_err(error)? != 2
-                || matches!(&r[..2], [0, 0] | [255, 255])
-            {
-                return Err(error("Invalid Rival 3 firmware"));
+            if i.product_id() == 0x184c {
+                output(&h, &[0, 0x10, 0])?;
+                let mut r = [0; 64];
+                if h.read_timeout(&mut r, 120).map_err(error)? != 2
+                    || matches!(&r[..2], [0, 0] | [255, 255])
+                {
+                    return Err(error("Invalid Rival 3 firmware"));
+                }
+                (Protocol::SteelSeries, None)
+            } else {
+                // SteelSeries Apex / Aerox / QCK 0x21 direct frame support
+                (Protocol::SteelSeriesZone { report: [0u8; 65] }, None)
             }
-            (Protocol::SteelSeries, 4)
+        }
+        0x31e3 | 0x03eb => (Protocol::WootingV3 { led_count: 120 }, None),
+        0x054c => {
+            let bluetooth = d.interface_number() == -1;
+            if matches!(i.product_id(), 0x0ce6 | 0x0df2) {
+                (Protocol::SonyDualSense { bluetooth }, None)
+            } else {
+                (Protocol::SonyDs4 { bluetooth }, None)
+            }
         }
         _ => {
             let p = logitech(&h)?;
-            let Protocol::Logitech { ref zones, .. } = p else {
-                unreachable!()
-            };
-            let n = zones.len();
-            (p, n)
+            (p, None)
         }
     };
+    let count = match &protocol {
+        Protocol::Razer
+        | Protocol::SteelSeriesZone { .. }
+        | Protocol::SonyDualSense { .. }
+        | Protocol::SonyDs4 { .. } => 1,
+        Protocol::RazerMatrix { .. } => 24,
+        Protocol::RazerArgb { .. } => 15,
+        Protocol::SteelSeries => 4,
+        Protocol::WootingV3 { led_count } => *led_count,
+        Protocol::Logitech { zones, .. } => zones.len(),
+    };
     let name = d.product_string().unwrap_or("RGB peripheral").to_string();
+    let default_mode = match &protocol {
+        Protocol::RazerArgb { .. } | Protocol::RazerMatrix { .. } | Protocol::WootingV3 { .. } => {
+            halo_core_types::DeviceSyncMode::FullDynamic
+        }
+        _ => halo_core_types::DeviceSyncMode::StaticOnly,
+    };
+    let channels = channels_override.unwrap_or_else(|| {
+        vec![ChannelInfo {
+            default_sync_mode: default_mode,
+            index: 0,
+            hardware_label: name.clone(),
+            default_led_count: count,
+            max_led_count: count,
+            requires_user_mapping: false,
+            resizable: false,
+        }]
+    });
+    let peripheral = !matches!(&protocol, Protocol::RazerArgb { .. });
     Ok(Device {
         handle: Mutex::new(h),
         protocol,
         descriptor: DeviceDescriptor {
-            is_webhid_peripheral: true,
-            default_sync_mode: halo_core_types::DeviceSyncMode::StaticOnly,
+            is_webhid_peripheral: peripheral,
+            default_sync_mode: default_mode,
             id: format!("hid-{}", d.path().to_string_lossy()),
             vendor: d.manufacturer_string().unwrap_or("HID").into(),
-            model: name.clone(),
+            model: name,
             bus: DeviceBus::UsbHid,
             requires_pawnio: false,
             fully_supported: true,
-            channels: vec![ChannelInfo {
-                default_sync_mode: halo_core_types::DeviceSyncMode::StaticOnly,
-                index: 0,
-                hardware_label: name,
-                default_led_count: count,
-                max_led_count: count,
-                requires_user_mapping: false,
-                resizable: false,
-            }],
+            channels,
         },
     })
 }
@@ -198,26 +305,114 @@ fn rival(zone: u8, c: Color) -> [u8; 8] {
     [0, 5, 0, zone, c.r, c.g, c.b, 100]
 }
 impl RgbDevice for Device {
+    fn category(&self) -> Option<halo_core_types::DeviceCategory> {
+        use halo_core_types::DeviceCategory as Category;
+        if matches!(&self.protocol, Protocol::RazerArgb { .. }) {
+            return Some(Category::LedStrip);
+        }
+        if matches!(&self.protocol, Protocol::WootingV3 { .. }) {
+            return Some(Category::Keyboard);
+        }
+        let name = self.descriptor.model.to_ascii_lowercase();
+        if [
+            "keyboard",
+            "huntsman",
+            "blackwidow",
+            "cynosa",
+            "deathstalker",
+            "ornata",
+            "apex",
+        ]
+        .iter()
+        .any(|term| name.contains(term))
+        {
+            return Some(Category::Keyboard);
+        }
+        if ["headset", "kraken", "arctis", "headphone"]
+            .iter()
+            .any(|term| name.contains(term))
+        {
+            return Some(Category::Headset);
+        }
+        if ["mousepad", "mouse pad", "qck", "firefly", "goliathus"]
+            .iter()
+            .any(|term| name.contains(term))
+        {
+            return Some(Category::DeskMat);
+        }
+        if matches!(
+            &self.protocol,
+            Protocol::SonyDualSense { .. } | Protocol::SonyDs4 { .. }
+        ) {
+            return Some(Category::Other);
+        }
+        None
+    }
+
     fn descriptor(&self) -> &DeviceDescriptor {
         &self.descriptor
     }
     fn write_channel(&mut self, i: usize, leds: &[Color]) -> Result<(), DeviceError> {
-        if i != 0 {
-            return Err(DeviceError::InvalidChannel(i));
-        }
-        if leds.len() != self.descriptor.channels[0].default_led_count {
+        let info = self
+            .descriptor
+            .channels
+            .get(i)
+            .ok_or(DeviceError::InvalidChannel(i))?;
+        if leds.is_empty() || leds.len() > info.max_led_count {
             return Err(error("Unexpected peripheral frame length"));
         }
         let h = self.handle.get_mut().map_err(error)?;
-        match &self.protocol {
+        match &mut self.protocol {
             Protocol::Razer => {
                 let c = leds[0];
                 razer_exchange(h, &chroma(3, 0x0a, &[6, c.r, c.g, c.b]))?;
+            }
+            Protocol::RazerMatrix { rows, cols } => {
+                let step = (*cols).min(22);
+                for r in 0..*rows {
+                    let mut args = vec![0x00, 0x00, r as u8, 0, (step - 1) as u8];
+                    for c_idx in 0..step {
+                        let c = leds[(r * step + c_idx) % leds.len()];
+                        args.extend_from_slice(&[c.r, c.g, c.b]);
+                    }
+                    razer_exchange(h, &chroma(0x0f, 0x03, &args))?;
+                }
+                razer_exchange(h, &chroma(0x0f, 0x02, &[0x00, 0x00, 0x08, 0x00, 0x01]))?;
+            }
+            Protocol::RazerArgb { channels } => {
+                if i >= *channels {
+                    return Err(DeviceError::InvalidChannel(i));
+                }
+                let n = leds.len().min(20);
+                let mut args = vec![0x00, 0x00, i as u8, 0, (n - 1) as u8];
+                for &c in leds.iter().take(n) {
+                    args.extend_from_slice(&[c.r, c.g, c.b]);
+                }
+                razer_exchange(h, &chroma(0x0f, 0x03, &args))?;
+                razer_exchange(h, &chroma(0x0f, 0x02, &[0x00, 0x00, 0x08, 0x00, 0x01]))?;
             }
             Protocol::SteelSeries => {
                 for (i, &c) in leds.iter().enumerate() {
                     output(h, &rival(1 + i as u8, c))?;
                 }
+            }
+            Protocol::SteelSeriesZone { report, .. } => {
+                let c = leds[0];
+                report.fill(0);
+                report[1..6].copy_from_slice(&[0x21, 0xff, c.r, c.g, c.b]);
+                h.send_feature_report(report).map_err(error)?;
+            }
+            Protocol::WootingV3 { .. } => {
+                let mut pkt = vec![0u8; 2046];
+                pkt[0..4].copy_from_slice(&[4, 0xd1, 0xda, 0x0b]);
+                for (idx, c) in leds.iter().take(120).enumerate() {
+                    let c16: u16 = (u16::from(c.r & 0xf8) << 8)
+                        | (u16::from(c.g & 0xfc) << 3)
+                        | (u16::from(c.b & 0xf8) >> 3);
+                    let off = 4 + idx * 2;
+                    pkt[off..off + 2].copy_from_slice(&c16.to_le_bytes());
+                }
+                output(h, &pkt)?;
             }
             Protocol::Logitech { feat, func, zones } => {
                 for ((z, e), c) in zones.iter().zip(leds) {
@@ -236,6 +431,51 @@ impl RgbDevice for Device {
                     )?;
                 }
             }
+            Protocol::SonyDualSense { bluetooth } => {
+                let c = leds[0];
+                if *bluetooth {
+                    let mut buf = [0u8; 79];
+                    buf[0] = 0xa2;
+                    buf[1] = 0x31;
+                    buf[2] = 0x02;
+                    buf[3] = 0x0f;
+                    buf[4] = 0x55;
+                    buf[41] = 0xff;
+                    buf[44] = 0x02;
+                    buf[45] = 0x02;
+                    buf[46] = 0x20;
+                    buf[47..50].copy_from_slice(&[c.r, c.g, c.b]);
+                    let crc = crc32_ieee(&buf[..75]);
+                    buf[75..79].copy_from_slice(&crc.to_le_bytes());
+                    output(h, &buf[1..])?;
+                } else {
+                    let mut buf = [0u8; 48];
+                    buf[0] = 0x02;
+                    buf[1] = 0x0f;
+                    buf[2] = 0x55;
+                    buf[39] = 0xff;
+                    buf[43] = 0x02;
+                    buf[44] = 0x20;
+                    buf[45..48].copy_from_slice(&[c.r, c.g, c.b]);
+                    output(h, &buf)?;
+                }
+            }
+            Protocol::SonyDs4 { bluetooth } => {
+                let c = leds[0];
+                if *bluetooth {
+                    let mut buf = [0u8; 79];
+                    buf[0..5].copy_from_slice(&[0xa2, 0x11, 0xc0, 0x00, 0x07]);
+                    buf[9..12].copy_from_slice(&[c.r, c.g, c.b]);
+                    let crc = crc32_ieee(&buf[..75]);
+                    buf[75..79].copy_from_slice(&crc.to_le_bytes());
+                    output(h, &buf[1..])?;
+                } else {
+                    let buf = [
+                        0x05, 0x07, 0x00, 0x00, 0x00, 0x00, c.r, c.g, c.b, 0x00, 0x00,
+                    ];
+                    output(h, &buf)?;
+                }
+            }
         }
         Ok(())
     }
@@ -252,7 +492,18 @@ pub fn discover(api: &HidApi, yielded: &impl Fn(u16, u16) -> bool) -> Vec<Box<dy
                 i.usage(),
             )
         })
-        .filter_map(|i| open(api, i).ok().map(|d| Box::new(d) as Box<dyn RgbDevice>))
+        .filter_map(|i| match open(api, i) {
+            Ok(d) => Some(Box::new(d) as Box<dyn RgbDevice>),
+            Err(e) => {
+                eprintln!(
+                    "HID peripheral {:04x}:{:04x} interface {}: {e}",
+                    i.vendor_id(),
+                    i.product_id(),
+                    i.interface_number()
+                );
+                None
+            }
+        })
         .collect()
 }
 pub fn test(vendor: u16) -> Result<(), DeviceError> {
@@ -359,5 +610,7 @@ mod tests {
         assert!(!candidate(0x1532, 0xbf, 1, 1, 0));
         assert!(!candidate(0x046d, 0xffff, 1, 0xff00, 2));
         assert!(!candidate(0x1038, 0x184c, 0, 1, 2));
+        assert!(candidate(0x054c, 0x0ce6, 0, 1, 5));
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
     }
 }

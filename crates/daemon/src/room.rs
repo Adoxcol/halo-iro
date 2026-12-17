@@ -5,7 +5,7 @@ use halo_bus_ble::{Action, Manager, Status, Target};
 use halo_bus_nvapi::playback::{with_meter, Meter};
 use halo_core_types::{
     room::{Order, Protocol, RoomEffect, Strip},
-    Color, EffectSpec,
+    Color, ColorCalibration, EffectSpec,
 };
 use serde_json::{json, Value};
 use std::{
@@ -156,7 +156,10 @@ impl Scene {
             Spectrum => Color::from_hsv((phase * 16.).rem_euclid(360.), 0.93, 1.),
             Sunset => Color::new(255, 105, 24)
                 .lerp(Color::new(102, 29, 122), 0.5 - 0.5 * (phase * 0.18).cos()),
-            Candle => sample(EffectSpec::WarmCandle { speed }),
+            Candle => sample(EffectSpec::WarmCandle {
+                speed,
+                palette: None,
+            }),
             Breathing => sample(EffectSpec::BreathingHalo {
                 dual_color: false,
                 primary: s.color,
@@ -166,11 +169,20 @@ impl Scene {
             }),
         }
     }
-    fn render(&self, s: &Strip, pc: Option<Color>, test: Option<&Trial>) -> Target {
+    fn render(
+        &self,
+        s: &Strip,
+        pc: Option<Color>,
+        cal: Option<ColorCalibration>,
+        test: Option<&Trial>,
+    ) -> Target {
         let mut power = self.level > 0. && s.power && s.scheduled_on(self.minute);
         let mut color = pc
             .unwrap_or_else(|| self.standalone(s))
             .scale(s.brightness * self.level);
+        if let Some(cal) = cal {
+            color = cal.apply(color);
+        }
         let mut protocol = s.protocol;
         let mut order = s.order;
         let mut handoff = if !s.keep_animating || !power || s.brightness == 0. {
@@ -249,9 +261,25 @@ async fn run(
                 let active={
                     let Ok(slot)=rig.try_lock() else {continue};
                     let Ok(l)=slot.as_ref() else {continue};
-                    matches!(l.config.active_effect,EffectSpec::Music{..}) ||
-                    l.config.device_overrides.values().any(|o|matches!(o.effect_override,Some(EffectSpec::Music{..}))) ||
-                    l.config.room.strips.iter().any(|s| s.connect&&!s.hidden&&!s.sync&&s.effect==RoomEffect::Music&&s.power)
+                    matches!(
+                        l.config.active_effect,
+                        EffectSpec::Music { .. }
+                            | EffectSpec::CustomLeds {
+                                animation: halo_core_types::CustomAnimationMode::MusicReactive,
+                                ..
+                            }
+                    ) || l.config.device_overrides.values().any(|o| {
+                        matches!(
+                            o.effect_override,
+                            Some(EffectSpec::Music { .. })
+                                | Some(EffectSpec::CustomLeds {
+                                    animation: halo_core_types::CustomAnimationMode::MusicReactive,
+                                    ..
+                                })
+                        )
+                    }) || l.config.room.strips.iter().any(|s| {
+                        s.connect && !s.hidden && !s.sync && s.effect == RoomEffect::Music && s.power
+                    })
                 };
                 let levels=if active{meter.sample()}else{meter.reset();[0.;8]};
                 if let Ok(mut slot)=rig.try_lock(){
@@ -285,6 +313,10 @@ async fn run(
                     EffectSpec::SpectrumWave { .. }
                     | EffectSpec::RainbowCycle { .. }
                     | EffectSpec::AuroraDrift { .. }
+                    | EffectSpec::HaloIro { .. }
+                    | EffectSpec::HaloIroV2 { .. }
+                    | EffectSpec::Starlight { .. }
+                    | EffectSpec::ColorShift { .. }
                     | EffectSpec::PastelDiffusion { .. } => Some(Action::Cycle),
                     _ => None,
                 }
@@ -293,6 +325,7 @@ async fn run(
                 p.started.elapsed() < Duration::from_secs(18)
                     && !l.config.room.strips.iter().any(|s| s.address == *id)
             });
+            let cal_preview = l.calibration_preview();
             let inputs = l
                 .config
                 .room
@@ -300,11 +333,16 @@ async fn run(
                 .iter()
                 .filter(|s| s.connect && !s.hidden)
                 .map(|s| {
-                    (
-                        s.clone(),
+                    let cal = l
+                        .config
+                        .color_calibrations
+                        .get(&format!("ble::{}", s.address))
+                        .copied();
+                    let sample = cal_preview.or_else(|| {
                         s.sync
-                            .then(|| l.room_sample(s.spatial.then_some(s.position))),
-                    )
+                            .then(|| l.room_sample(s.spatial.then_some(s.position)))
+                    });
+                    (s.clone(), sample, cal)
                 })
                 .collect::<Vec<_>>();
             (
@@ -321,11 +359,11 @@ async fn run(
         };
         tests.retain(|addr, t| {
             t.start.elapsed().as_millis() < if t.color.is_some() { 5500 } else { 2600 }
-                && strips.iter().any(|(s, _)| &s.address == addr)
+                && strips.iter().any(|(s, _, _)| &s.address == addr)
         });
         let mut targets: Vec<_> = strips
             .iter()
-            .map(|(s, c)| scene.render(s, *c, tests.get(&s.address)))
+            .map(|(s, c, cal)| scene.render(s, *c, *cal, tests.get(&s.address)))
             .collect();
         targets.extend(probes.iter().map(|(address, p)| Target {
             address: address.clone(),
@@ -357,14 +395,25 @@ mod tests {
             time: 0.,
             on_quit: Some(Action::Cycle),
         };
-        let t = scene.render(&s, Some(Color::new(200, 100, 0)), None);
+        let t = scene.render(&s, Some(Color::new(200, 100, 0)), None, None);
         assert_eq!(t.color, Color::new(50, 25, 0));
         assert_eq!(t.handoff, Some(Action::Cycle));
+        let cal_t = scene.render(
+            &s,
+            Some(Color::new(200, 100, 200)),
+            Some(ColorCalibration {
+                r: 1.0,
+                g: 0.8,
+                b: 0.5,
+            }),
+            None,
+        );
+        assert_eq!(cal_t.color, Color::new(50, 20, 25));
         s.schedule = true;
-        assert!(!scene.render(&s, None, None).power);
+        assert!(!scene.render(&s, None, None, None).power);
         s.schedule = false;
         scene.level = 0.;
-        assert!(!scene.render(&s, None, None).power);
-        assert_eq!(scene.render(&s, None, None).handoff, None);
+        assert!(!scene.render(&s, None, None, None).power);
+        assert_eq!(scene.render(&s, None, None, None).handoff, None);
     }
 }

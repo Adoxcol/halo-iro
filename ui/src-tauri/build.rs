@@ -1,8 +1,14 @@
 use std::{env, fs, path::PathBuf, process::Command};
+
 fn main() {
     let target = env::var("TARGET").unwrap();
     if target.contains("windows") {
-        let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
+        let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+        // Keep paths lexical and absolute so MSVC receives no `..` segments.
+        let root = manifest_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
         let profile = env::var("PROFILE").unwrap();
         let output = root.join("target");
         let mut cmd = Command::new(env::var_os("CARGO").unwrap());

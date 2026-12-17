@@ -1,4 +1,4 @@
-# halo-iro architecture · Version 0.5
+# halo-iro architecture · Version 1.0
 
 ## Desktop and lighting processes
 
@@ -23,3 +23,11 @@ Resetting a device removes just that channel's mapping and override. A full rese
 The conflict scanner offers a choice to yield a device, request that another application close, or ignore a conflict. Windows Dynamic Lighting has its own priority settings. If a LampArray is unavailable, the app can open those settings.
 
 RAM access requires explicit opt-in. Each SMBus transaction holds `Global\Access_SMBUS.HTP.Method`. See the [hardware notes](HARDWARE_PLAYBOOK.md) for read checks and write limits.
+
+## Updates
+
+The installer puts both binaries in the same Velopack package. The tray process checks GitHub after the window closes or starts hidden, then every six hours while hidden. A manual check works even with automatic checks disabled. Only the opt-in channel accepts GitHub prereleases or prerelease version tags. Both channels use the win feed and a full package for each version.
+
+After verifying the size and SHA-256, the app pauses new IPC requests, asks the daemon to exit through its named pipe and waits on that server process. A timeout cancels installation. Velopack's Update.exe waits for the UI process before replacing the directory and restarting halo-iro. The startup tray refresh connects to the new daemon. Fast install and update hooks exit before the tray, hardware and elevation code runs.
+
+Publish the tag as v followed by the full Cargo version, for example v1.0.0. Attach the installer, portable ZIP, full nupkg, RELEASES and releases.win.json together. Keep the win channel for prereleases and mark them as prereleases on GitHub.

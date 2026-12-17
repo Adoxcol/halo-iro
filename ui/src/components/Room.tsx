@@ -1,6 +1,6 @@
 import React,{useState,useRef} from 'react'
 import type {BluetoothState} from './useBluetooth'
-import {Bluetooth,Pin,Power,Radio,Plus,Trash2,EyeOff,SlidersHorizontal,Group as GroupIcon} from 'lucide-react'
+import {Bluetooth,Info,Pin,Power,Radio,Plus,Trash2,EyeOff,SlidersHorizontal,Group as GroupIcon} from 'lucide-react'
 import {clock,orders,effects,visibleLights,calibration,hex,rgb,wheel,updateLights,onCanvas,
   type RoomConfig,type Group,type Protocol,type Strip,type RGB} from '../room'
 import './room.css'
@@ -115,16 +115,20 @@ function Controls({s,patch}:{s:Strip;patch:Patch}){
       {['spectrum','candle','breathing','sunset'].includes(s.effect)&&<label>Speed<input type="range" min={.1} max={3} step={.1} value={s.speed}
         onChange={e=>patch({speed:+e.target.value},true)}/>{s.speed.toFixed(1)}×</label>}
     </>}
-    <div className="room-row"><span className="hi-note">Quick scenes</span>
+    <div className="room-row" title="Quick lighting themes">
       {([['Reading','#ffd79a',.85,'solid'],['Dusk','#ff7744',.55,'sunset'],['Late night','#ffa264',.65,'night']] as const).map(([name,h,brightness,effect])=>
         <button key={name} className="hi-action" onClick={()=>patch({sync:false,power:true,brightness,color:rgb(h),effect})}>{name}</button>)}
     </div>
-    <div className="room-row">
-      <label><input type="checkbox" checked={s.schedule} onChange={e=>patch({schedule:e.target.checked})}/>Daily schedule</label>
-      {s.schedule&&<>{time('on_minute')}{time('off_minute')}<small>Local time · power must be on</small></>}
-    </div>
-    <label><input type="checkbox" checked={s.keep_animating} onChange={e=>patch({keep_animating:e.target.checked})}/>Keep strip animating on quit</label>
-    <small>Supported controllers can continue cycling or breathing after the daemon exits. Schedules need halo-iro running.</small>
+    <details className="room-details">
+      <summary>Schedule &amp; quit behavior</summary>
+      <div className="room-col pt-2">
+        <div className="room-row">
+          <label><input type="checkbox" checked={s.schedule} onChange={e=>patch({schedule:e.target.checked})}/>Daily schedule</label>
+          {s.schedule&&<>{time('on_minute')}{time('off_minute')}</>}
+        </div>
+        <label title="Supported controllers continue cycling or breathing after halo-iro exits"><input type="checkbox" checked={s.keep_animating} onChange={e=>patch({keep_animating:e.target.checked})}/>Keep strip animating on quit</label>
+      </div>
+    </details>
   </>
 }
 
@@ -135,7 +139,7 @@ export function BluetoothStudio({room,save,invoke,desktop,bluetooth,remove,hide}
   const confirmation=useRef<HTMLDialogElement>(null)
   function confirmRemove(light:Strip){
     setRemoving(light)
-    confirmation.current?.showModal()
+    if(confirmation.current&&!confirmation.current.open)confirmation.current.showModal()
   }
   const [generic,showGeneric]=useState(false)
   const [draft,edit]=useState<Group>()
@@ -159,7 +163,12 @@ export function BluetoothStudio({room,save,invoke,desktop,bluetooth,remove,hide}
   }
   return <section className="room">
     <div className="room-row justify-between">
-      <div><h2 className="font-display text-xl">Bluetooth</h2><p className="hi-note">Connect strips, calibrate colors and control groups together.</p></div>
+      <div className="flex items-center gap-2.5">
+        <h1 className="hi-title">Bluetooth</h1>
+        <span className="hi-hint-dot" title="Connect BLE strips, calibrate color order, and group lights together. Close competing phone apps if a strip is busy.">
+          <Info size={14} strokeWidth={1.5}/>
+        </span>
+      </div>
       <div className="room-row">
         <span className="room-pill"><Bluetooth size={14}/>{count} connected</span>
         <button className="hi-action hi-primary" disabled={!desktop||status.scanning||!!pending} onClick={()=>{
@@ -190,13 +199,12 @@ export function BluetoothStudio({room,save,invoke,desktop,bluetooth,remove,hide}
         {error&&<small role="alert">{error}</small>}
         <label><input type="checkbox" checked={generic} onChange={e=>showGeneric(e.target.checked)}/>Include unknown BLE devices</label>
         {scanned&&!status.scanning&&!available.length&&<small>No new lights found. Try including unknown devices.</small>}
-        <div className="room-results">{available.map(b=><div key={b.address} className="room-row justify-between">
+        <div className="room-results">{available.map(b=><div key={b.address} className="room-row justify-between" title={`${b.address} · ${b.rssi??'?'} dBm`}>
           <div className="min-w-0 flex-1"><p className="truncate">{b.name||'Unnamed device'}</p>
-            <small>{b.address} · {b.rssi??'?'} dBm</small></div>
+            <small>{b.rssi??'?'} dBm</small></div>
           <button className="hi-action" disabled={!!pending} onClick={()=>{edit(undefined);void connect(b)}}>{pending===b.address?'Connecting…':'Connect'}</button>
         </div>)}</div>
-        <small>Close Lotus Lantern or other strip apps on your phone. Many controllers accept only one connection at a time.</small>
-        {count>=6&&<small>Windows radio capacity varies. Disconnect unused strips if connections keep retrying.</small>}
+        {count>=6&&<small>Disconnect unused strips if Windows BLE retries.</small>}
       </aside>
       <article className="room-panel frosted-panel room-col">
         {draft?<><h3>{editing===-1?'New group':'Edit group'}</h3>
@@ -226,9 +234,9 @@ export function BluetoothStudio({room,save,invoke,desktop,bluetooth,remove,hide}
           </div></>:<div className="room-empty"><Bluetooth size={42}/><h3>Bring your room into the scene</h3>
             <p>Scan for Lotus Lantern, DuoCo or HappyLighting strips. Use Blink to identify an unfamiliar controller, then calibrate its colors.</p></div>}
           {s&&(group||s.protocol!=='auto')&&<Controls s={s} patch={patch}/>}
-          {s&&!group&&<><hr/><h3 className="room-row"><SlidersHorizontal size={14}/>Controller</h3>
-            <Calibration key={s.address+String(s.connect)} s={s} patch={patch} invoke={invoke} connected={state(s)==='Connected'}/>
-          </>}
+          {s&&!group&&<details className="room-details" open={s.protocol==='auto'}><summary className="room-row"><SlidersHorizontal size={14}/>Protocol &amp; color calibration</summary>
+            <div className="pt-2"><Calibration key={s.address+String(s.connect)} s={s} patch={patch} invoke={invoke} connected={state(s)==='Connected'}/></div>
+          </details>}
         </>}
       </article>
     </div>

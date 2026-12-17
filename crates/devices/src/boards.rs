@@ -9,11 +9,13 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 
 const GIGABYTE_VID: u16 = 0x048d;
+const GIGABYTE_GC_VID: u16 = 0x0414;
 const ASUS_VID: u16 = 0x0b05;
 const MSI_VID: u16 = 0x1462;
 const MSI_COMMON_VID: u16 = 0x0db0;
 const ASROCK_VID: u16 = 0x26ce;
 const ASROCK_POLYCHROME_PID: u16 = 0x01a2;
+const ASROCK_DESKMINI_PID: u16 = 0x01a6;
 
 const ASROCK_ZONE_NAMES: [&str; 8] = [
     "RGB LED 1",
@@ -46,6 +48,7 @@ enum Protocol {
         zone_offsets: Vec<usize>,
         packet: Vec<u8>,
     },
+    Msi761([(&'static str, u8, u8, usize); 6]),
     AsrockPolychrome {
         zones: Vec<AsrockZone>,
         frames: Vec<Vec<Color>>,
@@ -77,13 +80,17 @@ fn classify_parts(
 ) -> Option<BoardFamily> {
     crate::registry::motherboard(vid, pid)?;
     match (vid, pid) {
-        (GIGABYTE_VID, 0x5702 | 0x8297) if usage_page == 0xff89 && usage == 0xcc => {
+        (GIGABYTE_VID, 0x5702 | 0x8297 | 0x8950) | (GIGABYTE_GC_VID, 0xa100)
+            if usage_page == 0xff89 && usage == 0xcc =>
+        {
             Some(BoardFamily::GigabyteLegacy)
         }
         (ASUS_VID, 0x19af) if (usage_page, usage) == (0xff72, 0xa1) => Some(BoardFamily::AsusAura),
-        (ASUS_VID, 0x18f3 | 0x1939 | 0x1a52 | 0x1aa6 | 0x1bed) if usage_page >= 0xff00 => {
-            Some(BoardFamily::AsusAura)
-        }
+        (
+            ASUS_VID,
+            0x1867 | 0x1872 | 0x1889 | 0x18a3 | 0x18a5 | 0x18f3 | 0x1939 | 0x1a52 | 0x1aa6 | 0x1b29
+            | 0x1bed,
+        ) if usage_page >= 0xff00 => Some(BoardFamily::AsusAura),
         (MSI_VID | MSI_COMMON_VID, _)
             if usage_page >= 0xff00
                 || (usage_page == 0x0001
@@ -92,7 +99,7 @@ fn classify_parts(
         {
             Some(BoardFamily::MsiMysticLight)
         }
-        (ASROCK_VID, ASROCK_POLYCHROME_PID)
+        (ASROCK_VID, ASROCK_POLYCHROME_PID | ASROCK_DESKMINI_PID)
             if usage_page >= 0xff00 || (usage_page == 0x0001 && usage == 0x0000) =>
         {
             Some(BoardFamily::AsrockPolychrome)
@@ -112,13 +119,13 @@ fn classify_info(d: &DeviceInfo) -> Option<BoardFamily> {
 }
 
 fn legacy_identity(pid: u16, p: &[u8]) -> bool {
-    let prefix = match pid {
+    let prefix: &[u8] = match pid {
         0x5702 => b"IT5702-GIGABYTE",
-        0x8297 => b"IT8297-GIGABYTE",
+        0x8297 | 0x8950 | 0xa100 => b"IT8297-GIGABYTE",
         _ => return false,
     };
     p.len() == 64
-        && (p[0] == 0xcc || (pid == 0x8297 && p[0] == 0))
+        && (p[0] == 0xcc || (matches!(pid, 0x8297 | 0x8950 | 0xa100) && p[0] == 0))
         && p[1] == 1
         && p[12..].starts_with(prefix)
 }
@@ -170,6 +177,18 @@ fn aura_lengths(config: &[u8; 65]) -> Option<Vec<usize>> {
             }
         })
         .collect()
+}
+
+fn argb_gamma(c: Color) -> Color {
+    let curve = |v: u8| -> u8 {
+        if v == 0 || v == 255 {
+            return v;
+        }
+        ((f32::from(v) / 255.0).powf(1.55) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color::new(curve(c.r), curve(c.g), curve(c.b))
 }
 
 fn aura_packet(channel: usize, offset: usize, colors: &[Color], last: bool) -> [u8; 65] {
@@ -408,7 +427,7 @@ fn probe(api: &HidApi, d: &DeviceInfo, family: BoardFamily) -> Result<Board, Dev
             if !legacy_identity(pid, &reply[..n]) {
                 return Err(io("Unknown Gigabyte firmware"));
             }
-            let channels = (0..8)
+            let mut channels: Vec<ChannelInfo> = (0..8)
                 .map(|index| ChannelInfo {
                     index,
                     default_sync_mode: mode,
@@ -419,6 +438,20 @@ fn probe(api: &HidApi, d: &DeviceInfo, family: BoardFamily) -> Result<Board, Dev
                     requires_user_mapping: true,
                 })
                 .collect();
+            // IT8297/IT5702 also expose addressable ARGB headers at commands 0x58/0x59 on channels 8 & 9.
+            if matches!(pid, 0x5702 | 0x8297 | 0x8950 | 0xa100) && reply[8] > 0 {
+                for strip in 0..2 {
+                    channels.push(ChannelInfo {
+                        index: 8 + strip,
+                        default_sync_mode: mode,
+                        hardware_label: format!("ARGB {}", strip + 1),
+                        default_led_count: 12,
+                        max_led_count: 120,
+                        resizable: true,
+                        requires_user_mapping: true,
+                    });
+                }
+            }
             (
                 "Gigabyte",
                 format!("IT{pid:04X}"),
@@ -429,33 +462,72 @@ fn probe(api: &HidApi, d: &DeviceInfo, family: BoardFamily) -> Result<Board, Dev
         BoardFamily::MsiMysticLight => {
             let mut buf = [0u8; 186];
             buf[0] = 0x52;
-            let n = h.get_feature_report(&mut buf).map_err(io)?;
-            let (report_len, zones) = msi_layout(n, &buf[..n])
-                .ok_or_else(|| io("Unsupported MSI Mystic Light report layout"))?;
-            let mut zone_offsets = Vec::with_capacity(zones.len());
-            let mut channels = Vec::with_capacity(zones.len());
-            for (index, (label, offset)) in zones.into_iter().enumerate() {
-                zone_offsets.push(offset);
-                channels.push(ChannelInfo {
-                    index,
-                    default_sync_mode: mode,
-                    hardware_label: label.into(),
-                    default_led_count: 1,
-                    max_led_count: 1,
-                    resizable: false,
-                    requires_user_mapping: true,
-                });
+            match h.get_feature_report(&mut buf) {
+                Ok(n) if msi_layout(n, &buf[..n]).is_some() => {
+                    let (report_len, zones) = msi_layout(n, &buf[..n])
+                        .ok_or_else(|| io("Unsupported MSI Mystic Light report layout"))?;
+                    let mut zone_offsets = Vec::with_capacity(zones.len());
+                    let mut channels = Vec::with_capacity(zones.len());
+                    for (index, (label, offset)) in zones.into_iter().enumerate() {
+                        zone_offsets.push(offset);
+                        channels.push(ChannelInfo {
+                            index,
+                            default_sync_mode: mode,
+                            hardware_label: label.into(),
+                            default_led_count: 1,
+                            max_led_count: 1,
+                            resizable: false,
+                            requires_user_mapping: true,
+                        });
+                    }
+                    (
+                        "MSI",
+                        "Mystic Light Motherboard".to_string(),
+                        channels,
+                        Protocol::MsiMysticLight {
+                            report_len,
+                            zone_offsets,
+                            packet: buf[..report_len].to_vec(),
+                        },
+                    )
+                }
+                _ => {
+                    // Newer Z790/X870/B850 MSI motherboards use 761-byte 0x52 / 0x51 packets.
+                    let mut setup = [0u8; 761];
+                    setup[0] = 0x52;
+                    let n = h.get_feature_report(&mut setup).map_err(io)?;
+                    if n < 761 {
+                        return Err(io("Unsupported MSI Mystic Light report layout"));
+                    }
+                    let zone_defs: [(&str, u8, u8, usize); 6] = [
+                        ("JARGB 1", 0x04, 1, 12),
+                        ("JARGB 2", 0x04, 2, 12),
+                        ("JARGB 3", 0x04, 3, 12),
+                        ("JAF", 0x08, 0, 12),
+                        ("JPIPE 1", 0x06, 0, 8),
+                        ("JRGB 1", 0x06, 0, 1),
+                    ];
+                    let channels = zone_defs
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (label, _, _, count))| ChannelInfo {
+                            index,
+                            default_sync_mode: mode,
+                            hardware_label: (*label).into(),
+                            default_led_count: *count,
+                            max_led_count: if *label == "JRGB 1" { 1 } else { 240 },
+                            resizable: *label != "JRGB 1",
+                            requires_user_mapping: true,
+                        })
+                        .collect();
+                    (
+                        "MSI",
+                        "Mystic Light 761 Motherboard".to_string(),
+                        channels,
+                        Protocol::Msi761(zone_defs),
+                    )
+                }
             }
-            (
-                "MSI",
-                "Mystic Light Motherboard".to_string(),
-                channels,
-                Protocol::MsiMysticLight {
-                    report_len,
-                    zone_offsets,
-                    packet: buf[..report_len].to_vec(),
-                },
-            )
         }
         BoardFamily::AsrockPolychrome => {
             let counts = asrock_read_header(&h, 0x02)?;
@@ -585,6 +657,7 @@ impl RgbDevice for Board {
                 output(h, &p)?;
                 let _ = h.read_timeout(&mut [0; 64], 40);
             }
+            Protocol::Msi761(_) => {}
         }
         Ok(())
     }
@@ -609,11 +682,30 @@ impl RgbDevice for Board {
         let h = self.handle.get_mut().map_err(io)?;
         match &mut self.protocol {
             Protocol::GigabyteLegacy => {
-                h.send_feature_report(&legacy_color(ch, colors[0]))
-                    .map_err(io)?;
-                let mut commit = [0; 64];
-                commit[..3].copy_from_slice(&[0xcc, 0x28, 0xff]);
-                h.send_feature_report(&commit).map_err(io)
+                if ch >= 8 {
+                    // Addressable ARGB headers (`0x58` for ARGB1, `0x59` for ARGB2).
+                    let cmd = if ch == 8 { 0x58u8 } else { 0x59u8 };
+                    for (idx, chunk) in colors.chunks(19).enumerate() {
+                        let mut p = [0u8; 64];
+                        p[0] = 0xcc;
+                        p[1] = cmd;
+                        p[2..4].copy_from_slice(&((idx * 57) as u16).to_le_bytes());
+                        p[4] = (chunk.len() * 3) as u8;
+                        for (slot, c) in p[5..].as_chunks_mut::<3>().0.iter_mut().zip(chunk) {
+                            slot.copy_from_slice(&[c.g, c.r, c.b]);
+                        }
+                        h.send_feature_report(&p).map_err(io)?;
+                    }
+                    let mut commit = [0; 64];
+                    commit[..3].copy_from_slice(&[0xcc, 0x28, 0xff]);
+                    h.send_feature_report(&commit).map_err(io)
+                } else {
+                    h.send_feature_report(&legacy_color(ch, colors[0]))
+                        .map_err(io)?;
+                    let mut commit = [0; 64];
+                    commit[..3].copy_from_slice(&[0xcc, 0x28, 0xff]);
+                    h.send_feature_report(&commit).map_err(io)
+                }
             }
             Protocol::AsusAura {
                 direct,
@@ -634,7 +726,9 @@ impl RgbDevice for Board {
                     direct[ch] = true;
                 }
                 let mut frame = vec![Color::BLACK; colors.len().max(previous[ch])];
-                frame[..colors.len()].copy_from_slice(colors);
+                for (dst, &src) in frame.iter_mut().zip(colors.iter()) {
+                    *dst = argb_gamma(src);
+                }
                 for (i, chunk) in frame.chunks(20).enumerate() {
                     output(
                         h,
@@ -654,6 +748,25 @@ impl RgbDevice for Board {
                     .ok_or(DeviceError::InvalidChannel(ch))?;
                 msi_write_zone(packet, offset, colors[0]);
                 h.send_feature_report(&packet[..*report_len]).map_err(io)
+            }
+            Protocol::Msi761(defs) => {
+                let (_, hdr0, hdr1, _) = *defs.get(ch).ok_or(DeviceError::InvalidChannel(ch))?;
+                let count = colors.len().min(240);
+                let mut pkt = vec![0u8; 761];
+                pkt[0] = 0x51;
+                pkt[1] = 0x09;
+                pkt[2] = hdr0;
+                pkt[3] = hdr1;
+                pkt[6] = count as u8;
+                for (slot, c) in pkt[7..]
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(colors.iter().take(count))
+                {
+                    slot.copy_from_slice(&[c.r, c.g, c.b]);
+                }
+                h.send_feature_report(&pkt).map_err(io)
             }
             Protocol::AsrockPolychrome { zones, frames } => {
                 if colors.len() != frames[ch].len() {

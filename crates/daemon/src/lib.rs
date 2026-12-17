@@ -6,6 +6,7 @@
 pub mod ambient;
 pub mod commands;
 pub mod idle;
+pub mod openrgb_sdk;
 pub mod power;
 #[cfg(windows)]
 mod room;

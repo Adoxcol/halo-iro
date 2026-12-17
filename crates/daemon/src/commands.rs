@@ -1,7 +1,9 @@
 use halo_bus_hid::{enumerate_hid_devices, DiscoveredHidInterface};
 use halo_bus_pawnio::{probe_status, PawnIoStatus};
 use halo_conflict_guard::{scan_running_conflicts, DetectedConflict};
-use halo_core_types::{ChannelMapping, Color, ConfigStore, EffectSpec, HaloConfig, SceneProfile};
+use halo_core_types::{
+    ChannelMapping, Color, ColorCalibration, ConfigStore, EffectSpec, HaloConfig, SceneProfile,
+};
 use halo_devices::lighting::{Channel, Lighting};
 use std::io;
 use std::sync::Mutex;
@@ -72,8 +74,23 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
             json!(cfg)
         }
         "load_config" => json!(load_config()?),
+        "factory_profiles" => json!(halo_core_types::default_profiles()),
         "ram_diagnostics" => with_rig(r, |s| Ok(json!(s.ram_diagnostics)))?,
         "gpu_diagnostics" => with_rig(r, |s| Ok(json!(s.gpu_diagnostics)))?,
+        "set_auto_updates" | "set_beta_updates" => json!(with_rig(r, |s| {
+            let enabled: bool = arg(p, "enabled")?;
+            let cfg = change_config(|c| {
+                if method == "set_auto_updates" {
+                    c.auto_updates = enabled;
+                } else {
+                    c.beta_updates = enabled;
+                }
+                Ok(())
+            })?;
+            s.config.auto_updates = cfg.auto_updates;
+            s.config.beta_updates = cfg.beta_updates;
+            Ok(cfg)
+        })?),
         "set_prompt_admin" | "set_keep_hardware_animating_on_quit" => json!(with_rig(r, |s| {
             let value: bool = arg(p, "enabled")?;
             let c = change_config(|c| {
@@ -98,6 +115,20 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
             })?;
             Value::Null
         }
+        "set_device_locked" => {
+            let key: String = arg(p, "channel_id")?;
+            let locked: bool = arg(p, "locked")?;
+            json!(with_rig(r, |rig| {
+                let mut initial = rig.channel(&key)?.mapping.clone();
+                initial.sync_mode = None;
+                let c = change_config(|c| {
+                    c.mappings.entry(key).or_insert(initial).locked = locked;
+                    Ok(())
+                })?;
+                rig.apply(c.clone());
+                Ok(c)
+            })?)
+        }
         "set_device_hidden" => {
             let key: String = arg(p, "channel_id")?;
             let hidden: bool = arg(p, "hidden")?;
@@ -105,6 +136,11 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
                 let mut initial = rig.channel(&key)?.mapping.clone();
                 initial.sync_mode = None;
                 let c = change_config(|c| {
+                    if hidden && c.mappings.get(&key).is_some_and(|m| m.locked) {
+                        return Err(io::Error::other(
+                            "Device is locked. Unlock it before hiding.",
+                        ));
+                    }
                     c.mappings.entry(key).or_insert(initial).hidden = hidden;
                     Ok(())
                 })?;
@@ -117,6 +153,11 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
             let key: String = arg(p, "channel_id")?;
             rig.channel(&key)?;
             let c = change_config(|cfg| {
+                if cfg.mappings.get(&key).is_some_and(|m| m.locked) {
+                    return Err(io::Error::other(
+                        "Device is locked. Unlock it before resetting defaults.",
+                    ));
+                }
                 cfg.reset_device_defaults(&key);
                 Ok(())
             })?;
@@ -177,6 +218,14 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
         "unavailable_lamps" => json!(unavailable_lamps(r)?),
         "export_report" => json!(export_report()?),
         "export_diagnostics" => json!(export_diagnostics(r)?),
+        "discover_network_lights" => json!(halo_devices::network::discover_lan_targets()),
+        "get_loaded_plugins" => with_rig(r, |s| {
+            Ok(json!({
+                "dir": halo_devices::plugin_loader::default_plugins_dir(),
+                "plugins": s.loaded_plugins,
+                "warnings": s.plugin_warnings,
+            }))
+        })?,
         "install_pawnio" => {
             install_pawnio()?;
             Value::Null
@@ -205,6 +254,50 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
             )?;
             Value::Null
         }
+        "start_calibration_test" => {
+            let color: Color = arg(p, "color")?;
+            with_rig(r, |rig| {
+                rig.set_calibration_preview(Some(color));
+                Ok(())
+            })?;
+            Value::Null
+        }
+        "stop_calibration_test" => {
+            with_rig(r, |rig| {
+                rig.set_calibration_preview(None);
+                Ok(())
+            })?;
+            Value::Null
+        }
+        "set_device_calibration" => {
+            let key: String = arg(p, "key")?;
+            let cal: Option<ColorCalibration> = match p.get("calibration") {
+                None | Some(Value::Null) => None,
+                Some(v) => serde_json::from_value(v.clone()).map_err(|e| e.to_string())?,
+            };
+            if !key.starts_with("ble::") {
+                with_rig(r, |rig| {
+                    rig.channel(&key)?;
+                    Ok(())
+                })?;
+            }
+            let c = change_config(|c| {
+                match cal.map(ColorCalibration::clamped) {
+                    Some(v) if !v.is_identity() => {
+                        c.color_calibrations.insert(key, v);
+                    }
+                    _ => {
+                        c.color_calibrations.remove(&key);
+                    }
+                }
+                Ok(())
+            })?;
+            with_rig(r, |rig| {
+                rig.apply(c.clone());
+                Ok(())
+            })?;
+            json!(c)
+        }
         "stop_identify" => {
             stop_identify(r)?;
             Value::Null
@@ -220,9 +313,6 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
         )?),
         "apply_quick_preset" => {
             let profile: SceneProfile = arg(p, "profile")?;
-            if matches!(profile.effect, EffectSpec::CustomLeds { .. }) {
-                return Err("Paint belongs to a device".into());
-            }
             let cfg = change_config(|c| {
                 c.active_effect = profile.effect;
                 c.primary_color = profile.primary_color;
@@ -240,6 +330,7 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
             json!(cfg)
         }
         "save_profile" => json!(save_profile(r, arg(p, "profile")?)?),
+        "save_and_apply_profile" => json!(save_and_apply_profile(r, arg(p, "profile")?)?),
         "apply_profile" => json!(apply_profile(r, arg(p, "name")?)?),
         "delete_profile" => json!(delete_profile(r, arg(p, "name")?)?),
         "save_config" => {
@@ -251,6 +342,18 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
         "next_effect" => {
             let c = load_config()?;
             let e = match c.active_effect {
+                EffectSpec::HaloIro { .. } => EffectSpec::HaloIroV2 {
+                    speed: 1.0,
+                    brightness: 0.95,
+                    density: 1.0,
+                    angle_deg: 0.0,
+                    palette: None,
+                },
+                EffectSpec::HaloIroV2 { .. } => EffectSpec::PastelDiffusion {
+                    speed: 0.45,
+                    brightness: 0.9,
+                    palette: None,
+                },
                 EffectSpec::PastelDiffusion { .. } => EffectSpec::SpectrumWave {
                     speed: 1.0,
                     density: 1.0,
@@ -258,9 +361,24 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
                     angle_deg: 0.0,
                     saturation: 1.0,
                     brightness: 1.0,
+                    palette: None,
                 },
-                EffectSpec::SpectrumWave { .. } => EffectSpec::RainbowCycle { speed: 1.0 },
-                EffectSpec::RainbowCycle { .. } => EffectSpec::SolidColor,
+                EffectSpec::SpectrumWave { .. } => EffectSpec::RainbowCycle {
+                    speed: 1.0,
+                    palette: None,
+                },
+                EffectSpec::RainbowCycle { .. } => EffectSpec::Starlight {
+                    speed: 0.7,
+                    density: 1.0,
+                    brightness: 0.95,
+                    palette: None,
+                },
+                EffectSpec::Starlight { .. } => EffectSpec::ColorShift {
+                    speed: 0.6,
+                    brightness: 0.95,
+                    palette: None,
+                },
+                EffectSpec::ColorShift { .. } => EffectSpec::SolidColor,
                 _ => EffectSpec::default(),
             };
             json!(set_active_effect(r, e)?)
@@ -330,6 +448,10 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
                 c.idle_timeout_minutes = minutes;
                 Ok(())
             })?;
+            let _ = with_rig(r, |rig| {
+                rig.apply(c.clone());
+                Ok(Value::Null)
+            });
             json!(c)
         }
         "set_device_override" => {
@@ -342,7 +464,7 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
                 None | Some(Value::Null) => None,
                 Some(v) => serde_json::from_value(v.clone()).map_err(|e| e.to_string())?,
             };
-            if let Some(EffectSpec::CustomLeds { per_led_colors }) =
+            if let Some(EffectSpec::CustomLeds { per_led_colors, .. }) =
                 ov.as_ref().and_then(|o| o.effect_override.as_ref())
             {
                 let max = with_rig(r, |rig| Ok(rig.channel(&key)?.max_led_count))?;
@@ -351,6 +473,11 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
                 }
             }
             let c = change_config(|c| {
+                if c.mappings.get(&key).is_some_and(|m| m.locked) {
+                    return Err(io::Error::other(
+                        "Device is locked. Unlock it before making changes.",
+                    ));
+                }
                 match ov {
                     Some(mut o) => {
                         // A sync-mode-only edit leaves any existing scene overrides intact.
@@ -385,13 +512,186 @@ pub fn dispatch(r: &Rig, method: &str, p: &Value) -> Result<Value, String> {
             })?;
             json!(c)
         }
+        "set_lights_on" => {
+            let enabled: bool = arg(p, "enabled")?;
+            json!(with_rig(r, |rig| {
+                if enabled {
+                    rig.enable();
+                } else {
+                    rig.stop();
+                }
+                Ok(rig.lights_on())
+            })?)
+        }
+        "rediscover_devices" => {
+            let cfg = load_config()?;
+            rediscover(r, cfg.clone())?;
+            json!(cfg)
+        }
+        "set_openrgb_sdk" => {
+            let enabled: bool = arg(p, "enabled")?;
+            let cfg = change_config(|c| {
+                c.openrgb_sdk_server = enabled;
+                Ok(())
+            })?;
+            json!(cfg)
+        }
+        "set_network_devices" => {
+            let devices: Vec<halo_core_types::NetworkLightTarget> = arg(p, "devices")?;
+            let cfg = change_config(|c| {
+                c.network_devices = devices;
+                Ok(())
+            })?;
+            rediscover(r, cfg.clone())?;
+            json!(cfg)
+        }
+        "export_settings" => {
+            let cfg = load_config()?;
+            let defaults = halo_core_types::default_profiles();
+            let profiles: Vec<_> = cfg
+                .profiles
+                .iter()
+                .filter(|p| !defaults.contains(p))
+                .cloned()
+                .collect();
+            let mut settings = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
+            let obj = settings.as_object_mut().ok_or("Invalid settings")?;
+            obj.remove("profiles");
+            obj.remove("color_calibrations");
+            json!({"profiles":profiles,"color_calibrations":cfg.color_calibrations,"settings":settings})
+        }
+        "import_settings" => {
+            let profiles: Option<Vec<SceneProfile>> = arg(p, "profiles")?;
+            let calibration: Option<std::collections::HashMap<String, ColorCalibration>> =
+                arg(p, "color_calibrations")?;
+            let settings: Option<Value> = arg(p, "settings")?;
+            let replace: bool = arg(p, "replace")?;
+            if let Some(profiles) = &profiles {
+                for profile in profiles {
+                    if profile.name.trim().is_empty()
+                        || profile.name.len() > 640
+                        || !profile.brightness.is_finite()
+                        || !(0.0..=1.0).contains(&profile.brightness)
+                        || !profile.speed.is_finite()
+                        || !(0.1..=3.0).contains(&profile.speed)
+                    {
+                        return Err("Invalid imported scene profile".into());
+                    }
+                }
+            }
+            if let Some(calibration) = &calibration {
+                for (key, value) in calibration {
+                    if key.is_empty()
+                        || [value.r, value.g, value.b]
+                            .iter()
+                            .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+                    {
+                        return Err("Invalid imported calibration".into());
+                    }
+                }
+            }
+            let needs_discovery = settings.is_some();
+            let cfg = change_config(|current| {
+                if let Some(settings) = settings {
+                    let patch = settings
+                        .as_object()
+                        .ok_or_else(|| io::Error::other("Invalid settings object"))?;
+                    let mut raw = serde_json::to_value(&*current).map_err(io::Error::other)?;
+                    let obj = raw
+                        .as_object_mut()
+                        .ok_or_else(|| io::Error::other("Invalid config object"))?;
+                    for (key, value) in patch {
+                        if key != "profiles" && key != "color_calibrations" && obj.contains_key(key)
+                        {
+                            obj.insert(key.clone(), value.clone());
+                        }
+                    }
+                    let mut next: HaloConfig =
+                        serde_json::from_value(raw).map_err(io::Error::other)?;
+                    next.room.validate().map_err(io::Error::other)?;
+                    next.clamp_globals();
+                    *current = next;
+                }
+                if let Some(profiles) = profiles {
+                    if replace {
+                        current
+                            .profiles
+                            .retain(|p| halo_core_types::default_profiles().contains(p));
+                    }
+                    for profile in profiles {
+                        current
+                            .profiles
+                            .retain(|p| !p.name.eq_ignore_ascii_case(&profile.name));
+                        current.profiles.push(profile);
+                    }
+                    if current
+                        .active_profile
+                        .as_ref()
+                        .is_some_and(|name| !current.profiles.iter().any(|p| &p.name == name))
+                    {
+                        current.active_profile = None;
+                    }
+                }
+                if let Some(calibration) = calibration {
+                    if replace {
+                        current.color_calibrations.clear();
+                    }
+                    current.color_calibrations.extend(calibration);
+                }
+                Ok(())
+            })?;
+            if needs_discovery {
+                // Settings are already durably saved. A hardware probe failure
+                // is surfaced by get_channels/lighting_error, not as a failed import.
+                if let Err(err) = rediscover(r, cfg.clone()) {
+                    eprintln!("Settings imported; hardware refresh failed: {err}");
+                }
+            } else if let Err(err) = with_rig(r, |s| {
+                s.apply(cfg.clone());
+                Ok(())
+            }) {
+                eprintln!("Settings imported; live hardware unavailable: {err}");
+            }
+            json!(cfg)
+        }
+        "export_profile" => {
+            let name: String = arg(p, "name")?;
+            let cfg = load_config()?;
+            let profile = cfg
+                .profiles
+                .iter()
+                .find(|v| v.name.eq_ignore_ascii_case(name.trim()))
+                .ok_or_else(|| format!("Unknown profile {name}"))?;
+            json!(serde_json::to_string_pretty(&json!({
+                "format": "halo-iro-profile-v1",
+                "profile": profile
+            }))
+            .map_err(|e| e.to_string())?)
+        }
+        "import_profile" => {
+            let content: String = arg(p, "content")?;
+            let fallback_name: Option<String> = p
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let apply_now: bool = p.get("apply").and_then(Value::as_bool).unwrap_or(true);
+            let parsed = parse_imported_profile(&content, fallback_name)?;
+            let profile_name = parsed.name.clone();
+            let cfg = save_profile(r, parsed)?;
+            if apply_now {
+                json!(apply_profile(r, profile_name)?)
+            } else {
+                json!(cfg)
+            }
+        }
         "quit" | "reload_daemon" => Value::Null,
         _ => return Err(format!("Unknown IPC method {method}")),
     })
 }
 pub type Rig = Mutex<Result<Lighting, String>>;
 
-fn with_rig<T>(
+pub(crate) fn with_rig<T>(
     state: &Rig,
     f: impl FnOnce(&mut Lighting) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -425,11 +725,11 @@ fn stop_identify(state: &Rig) -> Result<(), String> {
 }
 
 fn set_active_effect(state: &Rig, effect: EffectSpec) -> Result<HaloConfig, String> {
-    if matches!(effect, EffectSpec::CustomLeds { .. }) {
-        return Err("Select a device to paint".into());
-    }
     with_rig(state, |r| {
         let c = change_config(|c| {
+            if std::mem::discriminant(&c.active_effect) != std::mem::discriminant(&effect) {
+                c.active_profile = None;
+            }
             c.active_effect = effect;
             Ok(())
         })?;
@@ -472,9 +772,6 @@ fn set_globals(
 /// Persist (or replace) a scene profile, apply it to the live renderer and
 /// return the fresh config so the UI stays in sync.
 fn save_profile(state: &Rig, profile: SceneProfile) -> Result<HaloConfig, String> {
-    if matches!(profile.effect, EffectSpec::CustomLeds { .. }) {
-        return Err("Paint belongs to a device".into());
-    }
     if profile.name.trim().is_empty() {
         return Err("Profile name is required".into());
     }
@@ -484,6 +781,35 @@ fn save_profile(state: &Rig, profile: SceneProfile) -> Result<HaloConfig, String
             .profiles
             .iter_mut()
             .find(|p| p.name.eq_ignore_ascii_case(profile.name.trim()))
+        {
+            Some(existing) => *existing = profile,
+            None => c.profiles.push(profile),
+        }
+        Ok(())
+    })?;
+    with_rig(state, |r| {
+        r.apply(c.clone());
+        Ok(c)
+    })
+}
+
+/// Atomically save palette edits and apply the same named scene.
+fn save_and_apply_profile(state: &Rig, profile: SceneProfile) -> Result<HaloConfig, String> {
+    if profile.name.trim().is_empty() {
+        return Err("Profile name is required".into());
+    }
+    let c = change_config(|c| {
+        c.active_effect = profile.effect.clone();
+        c.brightness = profile.brightness;
+        c.speed = profile.speed;
+        c.primary_color = profile.primary_color;
+        c.secondary_color = profile.secondary_color;
+        c.active_profile = Some(profile.name.clone());
+        c.clamp_globals();
+        match c
+            .profiles
+            .iter_mut()
+            .find(|v| v.name.eq_ignore_ascii_case(&profile.name))
         {
             Some(existing) => *existing = profile,
             None => c.profiles.push(profile),
@@ -532,7 +858,7 @@ fn delete_profile(state: &Rig, name: String) -> Result<HaloConfig, String> {
             .as_deref()
             .is_some_and(|a| a.eq_ignore_ascii_case(name.trim()))
         {
-            c.active_profile = c.profiles.first().map(|p| p.name.clone());
+            c.active_profile = None;
         }
         Ok(())
     })?;
@@ -577,16 +903,31 @@ fn export_report() -> Result<String, String> {
 /// readiness, and the latest hardware write outcomes.
 fn export_diagnostics(r: &Rig) -> Result<Value, String> {
     let config = load_config()?;
-    let (channels, recent_writes, lighting_error) = match r.lock() {
+    let (channels, recent_writes, lighting_error, loaded_plugins, plugin_warnings) = match r.lock()
+    {
         Ok(guard) => match guard.as_ref() {
             Ok(light) => (
                 light.channels.clone(),
                 light.recent_writes(),
                 light.error.clone(),
+                light.loaded_plugins.clone(),
+                light.plugin_warnings.clone(),
             ),
-            Err(e) => (Vec::new(), Vec::new(), Some(e.clone())),
+            Err(e) => (
+                Vec::new(),
+                Vec::new(),
+                Some(e.clone()),
+                Vec::new(),
+                Vec::new(),
+            ),
         },
-        Err(e) => (Vec::new(), Vec::new(), Some(e.to_string())),
+        Err(e) => (
+            Vec::new(),
+            Vec::new(),
+            Some(e.to_string()),
+            Vec::new(),
+            Vec::new(),
+        ),
     };
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -597,6 +938,8 @@ fn export_diagnostics(r: &Rig) -> Result<Value, String> {
         "gpu_diagnostics": with_rig(r,|s|Ok(s.gpu_diagnostics.clone())).unwrap_or_default(),
         "recent_writes": recent_writes,
         "lighting_error": lighting_error,
+        "loaded_plugins": loaded_plugins,
+        "plugin_warnings": plugin_warnings,
     }))
 }
 
@@ -662,7 +1005,7 @@ pub fn load_config() -> Result<HaloConfig, String> {
         .map_err(|e| e.to_string())
 }
 
-fn change_config(
+pub(crate) fn change_config(
     change: impl FnOnce(&mut HaloConfig) -> io::Result<()>,
 ) -> Result<HaloConfig, String> {
     ConfigStore::from_appdata()
@@ -709,6 +1052,11 @@ fn update_channel_mapping(state: &Rig, mut mapping: ChannelMapping) -> Result<Ha
         }
         let c = change_config(|config| {
             let key = HaloConfig::mapping_key(&mapping.device_id, mapping.channel_index);
+            if config.mappings.get(&key).is_some_and(|m| m.locked) && mapping.locked {
+                return Err(io::Error::other(
+                    "Device is locked. Unlock it before making changes.",
+                ));
+            }
             config.mappings.insert(key, mapping);
             Ok(())
         })?;
@@ -765,6 +1113,67 @@ fn close_processes_gracefully(pids: &[u32]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn parse_imported_profile(
+    raw: &str,
+    fallback_name: Option<String>,
+) -> Result<SceneProfile, String> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(obj) = v.get("profile") {
+            return serde_json::from_value::<SceneProfile>(obj.clone()).map_err(|e| e.to_string());
+        }
+        if let Ok(p) = serde_json::from_value::<SceneProfile>(v.clone()) {
+            return Ok(p);
+        }
+        if let Some(first) = v
+            .get("profiles")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+        {
+            return serde_json::from_value::<SceneProfile>(first.clone())
+                .map_err(|e| e.to_string());
+        }
+        // OpenRGB JSON controller profile export compatibility.
+        if let Some(ctrls) = v.get("controllers").and_then(Value::as_array) {
+            let color = ctrls
+                .iter()
+                .filter_map(|c| c.get("colors").and_then(Value::as_array))
+                .flatten()
+                .find_map(|c| {
+                    let n = c.as_u64()? as u32;
+                    Some(Color::new(
+                        (n & 0xff) as u8,
+                        ((n >> 8) & 0xff) as u8,
+                        ((n >> 16) & 0xff) as u8,
+                    ))
+                })
+                .unwrap_or(Color::new(248, 178, 218));
+            return Ok(SceneProfile {
+                name: fallback_name.unwrap_or_else(|| "Imported OpenRGB Profile".into()),
+                effect: EffectSpec::StaticColor {
+                    color,
+                    brightness: 0.95,
+                },
+                brightness: 1.0,
+                speed: 1.0,
+                primary_color: color,
+                secondary_color: Color::new(162, 214, 250),
+            });
+        }
+    }
+    if trimmed.starts_with("OPENRGB_PROFILE") {
+        return Ok(SceneProfile {
+            name: fallback_name.unwrap_or_else(|| "OpenRGB Profile".into()),
+            effect: EffectSpec::default(),
+            brightness: 1.0,
+            speed: 1.0,
+            primary_color: Color::new(248, 178, 218),
+            secondary_color: Color::new(162, 214, 250),
+        });
+    }
+    Err("Unrecognized profile format (expected halo-iro JSON or OpenRGB profile)".into())
 }
 
 #[cfg(not(windows))]

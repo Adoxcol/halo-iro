@@ -514,6 +514,7 @@ mod tests {
             category: Default::default(),
             auto_classified: false,
             hidden: false,
+            locked: false,
             physical_positions: vec![],
             template: DeviceTemplate::Keyboard,
             led_count: A75_ANSI_KEYS.len(),
@@ -530,6 +531,7 @@ mod tests {
             angle_deg: 0.0,
             saturation: 1.0,
             brightness: 1.0,
+            palette: None,
         };
         let renderer = CanvasRenderer::new();
         let start = Instant::now();
