@@ -21,6 +21,10 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ClientOptions;
 
+// Both servers redirect process-wide APPDATA. Keep each server's entire
+// lifetime inside the lock so its peer cannot replace or remove its config.
+static TEST_CONFIG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Send one versioned JSON-RPC request over a fresh pipe connection.
 async fn rpc(pipe: &str, id: u64, method: &str, params: Value) -> Result<Value, String> {
     rpc_raw(pipe, Request::new(id, method.to_string(), params)).await
@@ -82,6 +86,7 @@ fn assert_close_json(actual: &Value, expected: f64) {
 async fn named_pipe_ipc_end_to_end() {
     // Hermetic sandbox: keep the test away from the real user config and the
     // real hardware so it can run anywhere, including CI.
+    let _config = TEST_CONFIG.lock().await;
     let appdata = std::env::temp_dir().join(format!("halo-iro-ipc-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&appdata).unwrap();
     std::env::set_var("APPDATA", &appdata);
@@ -703,6 +708,7 @@ async fn named_pipe_ipc_end_to_end() {
 
 #[tokio::test]
 async fn export_diagnostics_returns_sanitized_snapshot() {
+    let _config = TEST_CONFIG.lock().await;
     let appdata = std::env::temp_dir().join(format!("halo-iro-ipc-diag-{}", std::process::id()));
     std::fs::create_dir_all(&appdata).unwrap();
     std::env::set_var("APPDATA", &appdata);
@@ -733,5 +739,21 @@ async fn export_diagnostics_returns_sanitized_snapshot() {
     assert!(diag["pawnio"]["driver_installed"].is_boolean());
     assert!(diag["recent_writes"].is_array());
 
-    server.abort();
+    let before = rpc(&pipe, 2, "load_config", json!({})).await.unwrap();
+    assert_eq!(before["auto_updates"], true);
+    assert_eq!(before["beta_updates"], false);
+    rpc(&pipe, 3, "set_auto_updates", json!({"enabled":false}))
+        .await
+        .unwrap();
+    rpc(&pipe, 4, "set_beta_updates", json!({"enabled":true}))
+        .await
+        .unwrap();
+    rpc(&pipe, 5, "reload_daemon", json!({})).await.unwrap();
+    server.await.unwrap().unwrap();
+    let saved = halo_core_types::ConfigStore::from_appdata()
+        .unwrap()
+        .load()
+        .unwrap();
+    assert!(!saved.auto_updates && saved.beta_updates);
+    std::fs::remove_dir_all(&appdata).unwrap();
 }

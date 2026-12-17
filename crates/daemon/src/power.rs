@@ -244,6 +244,22 @@ mod windows {
         });
     }
 
+    // The window procedure always targets the process-wide RIG. Serialize
+    // broadcasts and inspect that same rig, including when a test runs alone.
+    #[cfg(test)]
+    pub(super) fn test_rig() -> (std::sync::MutexGuard<'static, ()>, &'static Arc<Rig>) {
+        use std::sync::Mutex;
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let guard = SERIAL.lock().unwrap();
+        let rig = RIG.get_or_init(|| {
+            std::env::set_var("HALO_IRO_FORCE_VIRTUAL_RIG", "1");
+            let light = halo_devices::lighting::Lighting::discover(Default::default()).unwrap();
+            Arc::new(Mutex::new(Ok(light)))
+        });
+        rig.lock().unwrap().as_mut().unwrap().enable();
+        (guard, rig)
+    }
+
     /// Test helper: dispatch a synthetic power broadcast through the wndproc.
     #[cfg(test)]
     pub fn send_power_broadcast(code: u32) {
@@ -263,21 +279,12 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
-    use halo_core_types::HaloConfig;
-    use halo_devices::lighting::Lighting;
 
     #[test]
     #[cfg(windows)]
     fn suspend_blacks_out_next_plan() {
-        let rig: std::sync::Arc<crate::commands::Rig> = std::sync::Arc::new(std::sync::Mutex::new(
-            Lighting::discover(HaloConfig::default()).map_err(|e| e.to_string()),
-        ));
-        if rig.lock().unwrap().is_err() {
-            return; // no hardware on this machine; nothing to assert
-        }
-        super::windows::start(rig.clone());
+        let (_guard, rig) = super::windows::test_rig();
         super::windows::send_power_broadcast(0x0004); // PBT_APMSUSPEND
-        std::thread::sleep(std::time::Duration::from_millis(50));
         let plan = {
             let mut guard = rig.lock().unwrap();
             guard.as_mut().unwrap().render_plan(0.5)
@@ -300,24 +307,20 @@ mod tests {
 
 #[cfg(test)]
 mod session_tests {
-    use halo_core_types::HaloConfig;
-    use halo_devices::lighting::Lighting;
 
     #[test]
     #[cfg(windows)]
     fn session_lock_blacks_out_leds_and_unlock_is_safe() {
-        let rig: std::sync::Arc<crate::commands::Rig> = std::sync::Arc::new(std::sync::Mutex::new(
-            Lighting::discover(HaloConfig::default()).map_err(|e| e.to_string()),
-        ));
-        if rig.lock().unwrap().is_err() {
-            return; // no hardware on this machine; nothing to assert
-        }
+        let (_guard, rig) = super::windows::test_rig();
         super::windows::send_session_change(0x7); // WTS_SESSION_LOCK
-        std::thread::sleep(std::time::Duration::from_millis(50));
         let plan = {
             let mut guard = rig.lock().unwrap();
             guard.as_mut().unwrap().render_plan(0.5)
         };
+        assert!(plan
+            .planned_writes()
+            .iter()
+            .any(|(_, _, frame)| frame.is_some()));
         for (_, _, frame) in &plan.planned_writes() {
             if let Some(colors) = frame {
                 assert!(
@@ -327,10 +330,6 @@ mod session_tests {
             }
         }
         super::windows::send_session_change(0x8); // WTS_SESSION_UNLOCK
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let _ = {
-            let mut guard = rig.lock().unwrap();
-            guard.as_mut().unwrap().render_plan(1.0)
-        };
+        assert!(rig.lock().unwrap().as_ref().unwrap().lights_on());
     }
 }
