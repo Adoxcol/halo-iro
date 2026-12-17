@@ -12,6 +12,7 @@ mod msi;
 mod msi_blackwell;
 mod nvidia_illum;
 mod palit_pny;
+mod partner;
 mod pny_blackwell;
 mod zotac;
 
@@ -23,6 +24,7 @@ use msi::MsiController;
 pub use msi::{restore_gpu_default, test_msi_lavender};
 use msi_blackwell::MsiBlackwellController;
 use palit_pny::PalitPnyController;
+use partner::{partner_driver, probe_registry_row};
 use pny_blackwell::PnyBlackwellController;
 use zotac::ZotacController;
 
@@ -341,183 +343,6 @@ pub(super) fn is_msi_suprim(gpu: &DetectedNvidiaGpu) -> bool {
     pci_vendor(gpu) == NVIDIA_VENDOR_ID
         && matches!(pci_device(gpu), 0x2206 | 0x2216 | 0x220a)
         && gpu.pci_subsystem_id == 0x38971462
-}
-
-fn partner_driver<T>(
-    bus: T,
-    gpu: &DetectedNvidiaGpu,
-    partner: GpuPartner,
-    protocol: GpuProtocol,
-    model: &str,
-) -> GpuDriver<T> {
-    GpuDriver {
-        cadence: Cadence::default(),
-        bus,
-        index: gpu.index,
-        positions: vec![],
-        protocol,
-        descriptor: gpu_descriptor(
-            format!(
-                "partner-{:04x}-gpu-{}",
-                pci_subsystem_vendor(gpu),
-                gpu.index
-            ),
-            partner.name(),
-            model,
-            "GPU lighting",
-        ),
-    }
-}
-
-fn probe_registry_row<T: GpuI2cTransport>(
-    mut bus: T,
-    gpu: &DetectedNvidiaGpu,
-    partner: GpuPartner,
-) -> Option<Result<GpuDriver<T>, DeviceError>> {
-    let index = gpu.index;
-    let rows: Vec<_> = crate::generated_ids::PCI
-        .iter()
-        .filter(|r| {
-            (r.0, r.1, r.2, r.3)
-                == (
-                    NVIDIA_VENDOR_ID,
-                    pci_device(gpu),
-                    pci_subsystem_vendor(gpu),
-                    pci_subsystem_device(gpu),
-                )
-        })
-        .collect();
-    if rows.is_empty() {
-        return None;
-    }
-
-    for &row in &rows {
-        let addr = row.4;
-        let proto = match row.5 {
-            "DetectMSIGPUControllers" | "DetectMSIGPUv2Controllers" => {
-                if MsiBlackwellController::is_blackwell_candidate(gpu) {
-                    return Some(MsiBlackwellController::probe(bus, gpu));
-                }
-                return Some(MsiController::probe(bus, gpu, true));
-            }
-            "DetectAsusAuraGPUControllers" => {
-                return Some(AsusController::probe_aura(bus, gpu, true));
-            }
-            "DetectENESMBusGPUControllers" => match AsusController::probe_ene(&mut bus, index) {
-                Ok(c) => GpuProtocol::Asus(c),
-                Err(e) => return Some(Err(e)),
-            },
-            "DetectEVGAACX3GPUControllers" | "DetectEVGAV3GPUControllers" => {
-                return Some(EvgaController::probe_v3(bus, gpu));
-            }
-            "DetectEVGAPascalGPUControllers" => {
-                match EvgaController::probe_pascal(&mut bus, index, addr) {
-                    Ok(Some(c)) => GpuProtocol::Evga(c),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            "DetectEVGATuringGPUControllers" => {
-                match EvgaController::probe_turing(&mut bus, index, addr) {
-                    Ok(Some(c)) => GpuProtocol::Evga(c),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            "DetectEVGAGP102GPUControllers" => match EvgaController::probe_gp102(&mut bus, index) {
-                Ok(Some(c)) => GpuProtocol::Evga(c),
-                Ok(None) => continue,
-                Err(e) => return Some(Err(e)),
-            },
-            "DetectZotacTuringGPUControllers" => {
-                match ZotacController::probe_turing(&mut bus, index, addr) {
-                    Ok(Some(c)) => GpuProtocol::Zotac(c),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            "DetectZotacV2GPUControllers" => {
-                return Some(ZotacController::probe_v2(bus, gpu));
-            }
-            "DetectZotacBlackwellGPUControllersPCI" => {
-                match ZotacController::probe_blackwell(&mut bus, index, addr) {
-                    Ok(Some(c)) => GpuProtocol::Zotac(c),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            "DetectColorfulTuringGPUControllers" => {
-                match PalitPnyController::probe_colorful_turing(&mut bus, index, addr) {
-                    Ok(Some(c)) => GpuProtocol::PalitPny(c),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            "DetectColorfulGPUControllers" => {
-                match PalitPnyController::probe_colorful_igame(&mut bus, index, addr, row.3) {
-                    Ok(Some(c)) => GpuProtocol::PalitPny(c),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            "DetectPNYLovelaceGPUControllers" => {
-                GpuProtocol::PalitPny(PalitPnyController::Pny(None))
-            }
-            "DetectPNYARGBEpicXGPUSmallControllers" => {
-                if PnyBlackwellController::is_blackwell_candidate(gpu) {
-                    return Some(PnyBlackwellController::probe(bus, gpu));
-                }
-                GpuProtocol::PalitPny(PalitPnyController::Pny(Some(false)))
-            }
-            "DetectPNYARGBEpicXGPULargeControllers" => {
-                if PnyBlackwellController::is_blackwell_candidate(gpu) {
-                    return Some(PnyBlackwellController::probe(bus, gpu));
-                }
-                GpuProtocol::PalitPny(PalitPnyController::Pny(Some(true)))
-            }
-            "DetectPalitGPUControllers" | "DetectPalitGPUv2Controllers" => {
-                return Some(PalitPnyController::probe_palit(bus, gpu, partner));
-            }
-            "DetectGalaxGPUControllers" => {
-                match PalitPnyController::probe_galax(&mut bus, index, addr) {
-                    Ok(Some(c)) => GpuProtocol::PalitPny(c),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            "DetectManliGPUControllers" => {
-                match PalitPnyController::probe_manli(&mut bus, index, addr) {
-                    Ok(Some(c)) => GpuProtocol::PalitPny(c),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            "DetectGigabyteRGBFusionGPUControllers" => {
-                match GigabyteController::probe_fusion_legacy(&mut bus, index, addr) {
-                    Ok(Some(c)) => GpuProtocol::Gigabyte(c),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            "DetectGigabyteRGBFusion2GPUControllers" => {
-                match GigabyteController::probe_fusion(&mut bus, index, addr) {
-                    Ok(Some(c)) => GpuProtocol::Gigabyte(c),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            name if name.starts_with("DetectGigabyteRGBFusion2Blackwell") => {
-                match GigabyteController::probe_blackwell(&mut bus, index, addr, name) {
-                    Ok(Some(c)) => GpuProtocol::Gigabyte(c),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            _ => continue,
-        };
-        return Some(Ok(partner_driver(bus, gpu, partner, proto, row.6)));
-    }
-    None
 }
 
 impl<T: GpuI2cTransport + Clone> GpuDriver<T> {
@@ -1377,23 +1202,15 @@ mod tests {
     }
 
     #[test]
-    fn ene_and_turing_layouts_and_colorful_packets() {
-        assert_eq!(asus::ene_layout("AUMA0-E6K5-0107"), Some((0x8100, 0x1c03)));
-        assert_eq!(asus::ene_layout("unknown"), None);
-        let packet = palit_pny::colorful_turing_packet(Color::new(255, 34, 8));
-        assert_eq!(packet[0], 8);
-        assert_eq!(packet.into_iter().fold(0, u8::wrapping_add), 255);
-        for (extended, n) in [(false, 11), (true, 122)] {
-            let p = palit_pny::igame_packet(Color::WHITE, extended);
-            assert_eq!(p.len(), n);
-            assert_eq!(
-                p[..n - 2]
-                    .iter()
-                    .map(|b| u16::from(*b))
-                    .sum::<u16>()
-                    .to_le_bytes(),
-                p[n - 2..]
-            );
-        }
+    fn pny_lovelace_retains_three_zone_writes_without_blackwell_setup() {
+        let board = gpu(0x268410de, 0x13ae196e);
+        let mut driver = GpuDriver::probe(MockBus::default(), &board).unwrap();
+        assert_eq!(driver.descriptor().vendor, "PNY");
+        assert!(driver.bus.events.is_empty());
+        driver.write_channel(0, &[Color::new(18, 52, 86)]).unwrap();
+        let expected: Vec<_> = (0..3)
+            .map(|led| (0x60, vec![2], Some(vec![6, 255, led, 0, 18, 52, 86])))
+            .collect();
+        assert_eq!(driver.bus.events, expected);
     }
 }
