@@ -14,7 +14,7 @@ The other three files are for the updater. The Windows binaries are unsigned. If
 - Device Studio lets you paint individual LEDs, mirror strokes and fill gradients. Fans, graphics cards and other devices now sit directly on the painting surface.
 - Color Calibration adjusts red, green and blue per device. You can correct one strip without changing every preset.
 - Bluetooth groups have their own colors and schedules. Network lighting adds WLED, DDP, sACN and supported smart lights. You can also enable the local OpenRGB SDK server.
-- We've expanded support for GPU controllers, hubs and peripherals. Smart Conflict Guard helps when two apps want the same device.
+- The GPU drivers now cover additional MSI and PNY Blackwell layouts alongside earlier cards such as the PNY RTX 4090 XLR8. We've also added drivers for hubs and peripherals. Smart Conflict Guard helps when two apps want the same device.
 - Appearance includes 14 themes and optional sounds. Scrollbars use the same compact thumb across panels.
 - Settings lets you export profiles, calibrations or a full backup. Review backups before sharing because they can contain network tokens.
 
