@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/halo-iro.svg" alt="halo-iro" width="820" />
+  <img src="docs/assets/readme-hero.png" alt="halo-iro" width="820" />
 </p>
 <p align="center">
   <a href="https://github.com/fahim-dskun/halo-iro/releases"><img alt="Download for Windows" src="https://img.shields.io/badge/Download-Windows_x64-346358?style=flat-square" /></a>
